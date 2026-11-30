@@ -1,0 +1,1 @@
+{"root":["./src/app.tsx","./src/main.tsx","./src/types.ts","./src/components/cameraworkstudio3d.tsx","./src/data/knowledgebase.ts","./src/utils/audiowaveform.ts","./src/utils/generator.ts","./src/utils/tabitomo.ts","./src/utils/__tests__/generator.test.ts"],"version":"5.9.3"}
