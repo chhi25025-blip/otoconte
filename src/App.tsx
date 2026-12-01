@@ -53,6 +53,7 @@ import {
   FocalLengthOption,
   MotionIntensity,
   PatternKey,
+  PersonCountMode,
   PlannedShot,
   Project,
   ScopeMode,
@@ -224,6 +225,8 @@ export function App() {
   const [pendingClimaxSec, setPendingClimaxSec] = useState<number>(13.5);
   const [hasPendingRangeChange, setHasPendingRangeChange] =
     useState<boolean>(false);
+  const hasManualPendingClimaxRef = useRef<boolean>(false);
+  const hasManualFormClimaxRef = useRef<boolean>(false);
 
   // タイムライン再生＆シームレス・スクラブ用ステート
   const [audioUrlMap, setAudioUrlMap] = useState<Record<string, string>>({});
@@ -252,6 +255,7 @@ export function App() {
   const [formAspectRatio, setFormAspectRatio] = useState<AspectRatio>('16:9');
   const [formLocations, setFormLocations] = useState<string[]>(['海']);
   const [formSubject, setFormSubject] = useState<string>('恋人・パートナー');
+  const [formPersonCount, setFormPersonCount] = useState<PersonCountMode>(2);
   const [formSongTitle, setFormSongTitle] = useState<string>('');
   const [formDurationSec, setFormDurationSec] = useState<number>(30);
   const [formTrimStartSec, setFormTrimStartSec] = useState<number>(0);
@@ -305,6 +309,7 @@ export function App() {
           Math.round(activeProject.durationSec * 0.45 * 2) / 2
       );
       setHasPendingRangeChange(false);
+      hasManualPendingClimaxRef.current = false;
     }
   }, [activeProjectId]);
 
@@ -746,6 +751,8 @@ export function App() {
     setFormScopeMode('multi-spot');
     setFormLocations(parsed.inferredLocationTags);
     setFormSubject(parsed.inferredSubject);
+    if (parsed.inferredSubject === '自分') setFormPersonCount(1);
+    else if (parsed.inferredSubject === '恋人・パートナー') setFormPersonCount(2);
     setImportedSpots(parsed.spots);
     setImportedTripDate(parsed.startDate);
     setShowTabitomoBox(true);
@@ -769,6 +776,7 @@ export function App() {
       setFormTrimStartSec(result.trimStartSec);
       setFormDurationSec(result.durationSec);
       setFormClimaxSec(result.suggestedClimaxSec);
+      hasManualFormClimaxRef.current = false;
       setFormBpm(result.estimatedBpm);
       setFormWaveformPeaks(result.peaks);
       setFormPendingAudioUrl(result.objectUrl);
@@ -794,7 +802,13 @@ export function App() {
     setFormTrimStartSec(sliced.trimStartSec);
     setFormDurationSec(sliced.durationSec);
     setFormWaveformPeaks(sliced.peaks);
-    setFormClimaxSec(sliced.suggestedClimaxSec);
+    if (!hasManualFormClimaxRef.current) {
+      setFormClimaxSec(sliced.suggestedClimaxSec);
+    } else {
+      setFormClimaxSec((prev) =>
+        Math.max(2.0, Math.min(Math.max(4, sliced.durationSec - 2.5), prev))
+      );
+    }
     setFormBpm(sliced.estimatedBpm);
   };
 
@@ -819,6 +833,10 @@ export function App() {
       aspectRatio: formAspectRatio,
       locationTags: formLocations.length > 0 ? formLocations : ['海'],
       subject: formSubject,
+      personCount:
+        formSubject === '風景のみ' || formSubject === 'モノ・商品'
+          ? undefined
+          : formPersonCount,
       songTitle: formSongTitle.trim() || undefined,
       durationSec: safeDuration,
       audioTrimStartSec: formTrimStartSec,
@@ -919,6 +937,7 @@ export function App() {
       setPendingClipDurationSec(regenerated.durationSec);
       setPendingClimaxSec(regenerated.climaxDropSec ?? 13.5);
       setHasPendingRangeChange(false);
+      hasManualPendingClimaxRef.current = false;
       setSelectedShotId(regenerated.shots[0]?.id || null);
       setPlayheadSec(0);
       triggerNotice(
@@ -960,6 +979,7 @@ export function App() {
 
     updateActiveProject(() => updated);
     setHasPendingRangeChange(false);
+    hasManualPendingClimaxRef.current = false;
     setPlayheadSec(0);
     setSelectedShotId(updated.shots[0]?.id || null);
     setBoardTab('compose');
@@ -1626,7 +1646,10 @@ export function App() {
                 climaxSec={formClimaxSec}
                 audioUrl={formPendingAudioUrl}
                 onChangeRange={handleFormTrimChange}
-                onChangeClimaxSec={setFormClimaxSec}
+                onChangeClimaxSec={(newClimax) => {
+                  hasManualFormClimaxRef.current = true;
+                  setFormClimaxSec(newClimax);
+                }}
               />
             </div>
 
@@ -1807,7 +1830,11 @@ export function App() {
                     <button
                       key={sub}
                       type="button"
-                      onClick={() => setFormSubject(sub)}
+                      onClick={() => {
+                        setFormSubject(sub);
+                        if (sub === '自分') setFormPersonCount(1);
+                        else if (sub === '恋人・パートナー') setFormPersonCount(2);
+                      }}
                       className={`px-3 py-1 rounded-lg text-xs border transition ${
                         formSubject === sub
                           ? 'bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 border-zinc-900 dark:border-zinc-100 font-medium'
@@ -1819,6 +1846,35 @@ export function App() {
                   ))}
                 </div>
               </div>
+
+              {formSubject !== '風景のみ' && formSubject !== 'モノ・商品' && (
+                <div>
+                  <label className="block text-xs text-zinc-500 mb-1.5">
+                    画面に映る人数
+                  </label>
+                  <div className="flex flex-wrap gap-1.5">
+                    {(
+                      [
+                        { count: 1 as PersonCountMode, label: '1人（相手を撮る）' },
+                        { count: 2 as PersonCountMode, label: '2人（ペアで映る）' },
+                      ]
+                    ).map((item) => (
+                      <button
+                        key={item.count}
+                        type="button"
+                        onClick={() => setFormPersonCount(item.count)}
+                        className={`px-3 py-1 rounded-lg text-xs border transition ${
+                          formPersonCount === item.count
+                            ? 'bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 border-zinc-900 dark:border-zinc-100 font-medium'
+                            : 'bg-white dark:bg-[#141519] text-zinc-600 dark:text-zinc-400 border-zinc-200 dark:border-zinc-800'
+                        }`}
+                      >
+                        {item.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* Card 3: 情緒・ワーク量 */}
@@ -2224,8 +2280,31 @@ export function App() {
                       setPendingTrimStartSec(newStart);
                       setPendingClipDurationSec(newDur);
                       setHasPendingRangeChange(true);
+                      if (!hasManualPendingClimaxRef.current) {
+                        const fullDur = activeProject.audioFullDurationSec || 180;
+                        const fullPeaks =
+                          activeProject.fullWaveformPeaks ||
+                          generateSyntheticWaveform(
+                            fullDur,
+                            fullDur * 0.45,
+                            activeProject.emotionCurve,
+                            160
+                          );
+                        const sliced = sliceWaveformForTrimRange(
+                          fullPeaks,
+                          fullDur,
+                          newStart,
+                          newDur
+                        );
+                        setPendingClimaxSec(sliced.suggestedClimaxSec);
+                      } else {
+                        setPendingClimaxSec((prev) =>
+                          Math.max(2.0, Math.min(Math.max(4, newDur - 2.5), prev))
+                        );
+                      }
                     }}
                     onChangeClimaxSec={(newClimax) => {
+                      hasManualPendingClimaxRef.current = true;
                       setPendingClimaxSec(newClimax);
                       setHasPendingRangeChange(true);
                     }}
@@ -2303,6 +2382,7 @@ export function App() {
                     shot={selectedShot}
                     aspectRatio={activeProject.aspectRatio}
                     subject={activeProject.subject}
+                    projectPersonCount={activeProject.personCount}
                     externalProgress={
                       isTimelinePlaying || isScrubbingPlayhead
                         ? (playheadActiveInfo?.localProgress ?? null)

@@ -356,6 +356,24 @@ export const AudioRangeTrimmer: React.FC<AudioRangeTrimmerProps> = ({
             {formatMMSS(trimStartSec)} - {formatMMSS(trimStartSec + clipDurationSec)}
           </span>
 
+          {typeof climaxSec === 'number' && (
+            <div
+              style={{
+                left: `${Math.max(
+                  4,
+                  Math.min(
+                    96,
+                    (climaxSec / Math.max(1, clipDurationSec)) * 100
+                  )
+                )}%`,
+              }}
+              className="pointer-events-none absolute top-0 bottom-0 w-0.5 bg-red-500/90 z-10"
+              title={`サビ頭: +${climaxSec}s (曲中 ${formatMMSS(trimStartSec + climaxSec)})`}
+            >
+              <div className="w-2 h-2 rounded-full bg-red-500 -ml-[3px] mt-0.5 shadow" />
+            </div>
+          )}
+
           <div
             onPointerDown={(e) => handlePointerDown(e, 'resize-right')}
             onPointerMove={handlePointerMove}
@@ -369,14 +387,39 @@ export const AudioRangeTrimmer: React.FC<AudioRangeTrimmerProps> = ({
 
       {/* サビ頭微調整 */}
       {typeof climaxSec === 'number' && onChangeClimaxSec && (
-        <div className="flex items-center justify-between gap-3 text-xs">
-          <span className="text-zinc-600 dark:text-zinc-400 flex items-center gap-1.5 shrink-0">
-            <Flame className="w-3.5 h-3.5 text-amber-500" />
-            サビ頭の位置:
-            <strong className="text-zinc-900 dark:text-zinc-100 font-mono">
-              +{climaxSec}s
-            </strong>
-          </span>
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-zinc-600 dark:text-zinc-400 flex items-center gap-1.5 shrink-0">
+              <Flame className="w-3.5 h-3.5 text-red-500" />
+              サビ頭:
+              <strong className="text-zinc-900 dark:text-zinc-100 font-mono">
+                +{climaxSec}s
+              </strong>
+              <span className="text-[11px] font-mono text-zinc-400">
+                (曲中 {formatMMSS(trimStartSec + climaxSec)})
+              </span>
+            </span>
+
+            {audioUrl && (
+              <button
+                type="button"
+                onClick={() => {
+                  const rawRel = previewCurrentSec - trimStartSec;
+                  const maxClimax = Math.max(4, clipDurationSec - 2.5);
+                  const clamped = Math.max(
+                    2.0,
+                    Math.min(maxClimax, Math.round(rawRel * 2) / 2)
+                  );
+                  onChangeClimaxSec(clamped);
+                }}
+                className="px-2 py-0.5 rounded-md text-[11px] font-medium bg-red-50 dark:bg-red-950/40 text-red-600 dark:text-red-300 border border-red-200 dark:border-red-900/60 hover:bg-red-100 dark:hover:bg-red-950/70 transition"
+                title="試聴再生中の位置をサビ頭に設定する"
+              >
+                今の位置をサビ頭に
+              </button>
+            )}
+          </div>
+
           <input
             type="range"
             min={2.0}

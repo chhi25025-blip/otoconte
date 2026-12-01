@@ -19,6 +19,7 @@ import {
   createCustomTemplateFromShot,
   parseMvShotPatternsFromText,
 } from '../customTemplates';
+import { sliceWaveformForTrimRange } from '../audioWaveform';
 import {
   SAMPLE_TABITOMO_SHARE_URL,
   analyzeSolarLighting,
@@ -346,5 +347,48 @@ describe('OtoConte v2.3 Composition Variety, Audio Trimming & Timeline Tests', (
       heightOffset: -0.3,
       focalLengthMm: 18,
     });
+  });
+
+  it('increases two-person shots when personCount is 2 and preserves focus/landmark metadata', () => {
+    const coupleBase: GenerationInput = {
+      ...sampleInput,
+      locationTags: ['夜景', '街'],
+      subject: '恋人・パートナー',
+      emotions: ['ロマンチック', 'きらきら', 'シネマティック'],
+    };
+
+    const twoPersonShots = generateShotsForPattern(
+      { ...coupleBase, personCount: 2 },
+      'A'
+    );
+    const onePersonShots = generateShotsForPattern(
+      { ...coupleBase, personCount: 1 },
+      'A'
+    );
+
+    const twoCountWhen2 = twoPersonShots.filter((s) => s.personCount === 2).length;
+    const twoCountWhen1 = onePersonShots.filter((s) => s.personCount === 2).length;
+
+    expect(twoCountWhen2).toBeGreaterThanOrEqual(2);
+    expect(twoCountWhen2).toBeGreaterThan(twoCountWhen1);
+
+    const landmarkShot = twoPersonShots.find((s) => s.hasLandmarkBackdrop);
+    if (landmarkShot) {
+      expect(landmarkShot.focusTarget).toBe('background');
+    }
+  });
+
+  it('detects sustained chorus drop instead of a brief spike in sliceWaveformForTrimRange', () => {
+    // 30秒の波形（120ビン）で、7.5秒付近(bin 30-31)に一瞬のスパイクがあり、
+    // 15秒(bin 60)以降で持続的にサビが盛り上がるケースを再現
+    const peaks = Array.from({ length: 120 }, (_, i) => {
+      if (i === 30 || i === 31) return 0.95; // 一瞬の単発スパイク
+      if (i >= 60 && i < 105) return 0.88; // 持続するサビ
+      return 0.25;
+    });
+
+    const res = sliceWaveformForTrimRange(peaks, 30, 0, 30, 120);
+    expect(res.suggestedClimaxSec).toBeGreaterThanOrEqual(13.0);
+    expect(res.suggestedClimaxSec).toBeLessThanOrEqual(18.0);
   });
 });

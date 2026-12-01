@@ -15,6 +15,7 @@ import {
   MotionIntensity,
   PatternKey,
   PatternPlan,
+  PersonCountMode,
   PlannedShot,
   Project,
   ScopeMode,
@@ -83,6 +84,7 @@ export interface GenerationInput {
   aspectRatio: AspectRatio;
   locationTags: string[];
   subject: string;
+  personCount?: PersonCountMode;
   songTitle?: string;
   durationSec: number;
   audioTrimStartSec?: number;
@@ -598,6 +600,14 @@ export function generateShotsForPattern(
       if (cand.isCustom) score += 8;
 
       if (!isNonPersonSubject) {
+        if (input.personCount === 2 && cand.personCount === 2) {
+          score += 24;
+        } else if (input.personCount === 1 && cand.personCount === 2) {
+          score -= 30;
+        }
+      }
+
+      if (!isNonPersonSubject) {
         if (isPreClimaxHold && cand.id === 'build-preclimax-back-hold')
           score += 18;
         if (isClimaxFirstShot && cand.id === 'peak-lookback-85mm') score += 18;
@@ -758,6 +768,9 @@ export function generateShotsForPattern(
       transitionNote: bestTemplate.transitionNote,
       stageType: bestTemplate.stageType,
       includesPerson: finalIncludesPerson,
+      personCount: bestTemplate.personCount,
+      focusTarget: bestTemplate.focusTarget,
+      hasLandmarkBackdrop: bestTemplate.hasLandmarkBackdrop,
       cameraAdjust: bestTemplate.defaultCameraAdjust
         ? { ...bestTemplate.defaultCameraAdjust }
         : undefined,
@@ -893,6 +906,7 @@ export function regenerateProjectFromAudio(
     aspectRatio: project.aspectRatio,
     locationTags: project.locationTags,
     subject: project.subject,
+    personCount: project.personCount,
     songTitle: project.songTitle || audio.fileName.replace(/\.[^.]+$/, ''),
     durationSec: audio.durationSec,
     audioTrimStartSec: audio.trimStartSec,
@@ -993,7 +1007,7 @@ export function getNextSwapShot(
   allCurrentShots: PlannedShot[],
   project: Pick<
     Project,
-    'locationTags' | 'subject' | 'emotions' | 'tone' | 'emotionCurve'
+    'locationTags' | 'subject' | 'emotions' | 'tone' | 'emotionCurve' | 'personCount'
   >
 ): PlannedShot {
   const usedIds = new Set(allCurrentShots.map((s) => s.templateId));
@@ -1045,6 +1059,8 @@ export function getNextSwapShot(
       score += 5;
     }
     if (cand.subjects.includes(project.subject)) score += 4;
+    if (project.personCount === 2 && cand.personCount === 2) score += 12;
+    else if (project.personCount === 1 && cand.personCount === 2) score -= 15;
     score += Math.random() * 3;
 
     if (score > bestScore) {
@@ -1079,6 +1095,9 @@ export function getNextSwapShot(
     transitionNote: bestCand.transitionNote,
     stageType: bestCand.stageType,
     includesPerson: isShotWithPerson(bestCand, project.subject),
+    personCount: bestCand.personCount,
+    focusTarget: bestCand.focusTarget,
+    hasLandmarkBackdrop: bestCand.hasLandmarkBackdrop,
     cameraAdjust: bestCand.defaultCameraAdjust
       ? { ...bestCand.defaultCameraAdjust }
       : undefined,

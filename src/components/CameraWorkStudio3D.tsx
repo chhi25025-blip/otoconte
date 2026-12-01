@@ -24,6 +24,7 @@ import {
 import {
   AspectRatio,
   CameraAdjustment,
+  PersonCountMode,
   PlannedShot,
   StageSceneType,
 } from '../types';
@@ -32,6 +33,7 @@ interface CameraWorkStudio3DProps {
   shot: PlannedShot;
   aspectRatio: AspectRatio;
   subject?: string;
+  projectPersonCount?: PersonCountMode;
   /** タイムライン全体の再生中に渡される、現在のカット内の進行度 (0.0〜1.0) */
   externalProgress?: number | null;
   isExternalPlaying?: boolean;
@@ -59,6 +61,7 @@ function evaluateCameraWorkPose(
   stageType: StageSceneType,
   p: number,
   showPerson: boolean,
+  isTwoPerson: boolean,
   cameraAdjust?: CameraAdjustment
 ): PoseEval {
   const ease = p * p * (3 - 2 * p);
@@ -73,18 +76,23 @@ function evaluateCameraWorkPose(
   const focalMeta =
     FOCAL_LENGTH_OPTIONS.find((f) => f.value === focalLength) ||
     FOCAL_LENGTH_OPTIONS[2];
+  const baseFov = focalMeta.fovDeg;
   let fov =
     typeof cameraAdjust?.focalLengthMm === 'number'
       ? focalMmToFovDeg(cameraAdjust.focalLengthMm)
-      : focalMeta.fovDeg;
+      : baseFov;
 
-  // 1. ショットサイズ（5段階）によるカメラ距離の明確な差
-  let dist = 2.6;
-  if (shotSize === '超引き') dist = 6.8;
-  else if (shotSize === '引き') dist = 4.4;
-  else if (shotSize === 'ミドル') dist = 2.45;
-  else if (shotSize === '寄り') dist = 1.45;
-  else if (shotSize === '超寄り') dist = 0.95;
+  // 1. 基準レンズ視野角とショットサイズ（5段階）から光学的な物理距離を算出
+  let desiredHeight = 1.9;
+  if (shotSize === '超引き') desiredHeight = 6.2;
+  else if (shotSize === '引き') desiredHeight = 3.6;
+  else if (shotSize === 'ミドル') desiredHeight = 1.9;
+  else if (shotSize === '寄り') desiredHeight = 1.0;
+  else if (shotSize === '超寄り') desiredHeight = 0.58;
+
+  let dist =
+    desiredHeight / (2 * Math.tan(THREE.MathUtils.degToRad(baseFov / 2)));
+  dist = THREE.MathUtils.clamp(dist, 0.95, 8.2);
 
   // 2. カメラアングル（高さ・傾き）による基準Y座標とロール角
   let camY = 1.38;
@@ -96,10 +104,19 @@ function evaluateCameraWorkPose(
     targetY = 1.54;
   }
 
-  if (angle === 'ground-level' || orientation === 'low-feet') {
+  if (angle === 'ground-level') {
     camY = 0.22;
-    targetY = 0.28;
-    dist = Math.min(dist, 1.85);
+    targetY = 0.24;
+    dist = Math.min(dist, 2.2);
+  } else if (orientation === 'low-feet') {
+    if (angle === 'high-angle') {
+      camY = 2.05;
+      targetY = 0.14;
+    } else {
+      camY = 0.32;
+      targetY = 0.22;
+      dist = Math.min(dist, 2.2);
+    }
   } else if (angle === 'low-angle') {
     camY = 0.62;
     targetY = shotSize === '超引き' ? 1.8 : 1.42;
@@ -135,9 +152,18 @@ function evaluateCameraWorkPose(
       break;
     }
     case 'nature-detail': {
-      // 手前の木々・水面・岩のディテール寄り
-      baseAzimuth = 0.28;
-      lookAt.set(-0.55, angle === 'high-angle' ? 0.35 : 0.72, -0.5);
+      if (stageType === 'table') {
+        baseAzimuth = 0.38;
+        lookAt.set(0.05, 0.96, 0.16);
+        camY = 1.08;
+        dist = Math.max(1.05, dist * 0.72);
+      } else if (stageType === 'street') {
+        baseAzimuth = 0.25;
+        lookAt.set(-1.25, 1.45, -1.6);
+      } else {
+        baseAzimuth = 0.28;
+        lookAt.set(-0.55, angle === 'high-angle' ? 0.35 : 0.72, -0.5);
+      }
       break;
     }
     case 'foreground-reveal': {
@@ -147,9 +173,24 @@ function evaluateCameraWorkPose(
       break;
     }
     case 'from-behind': {
-      // 背後（-Z側）から背中越しに奥の景色を撮る
-      baseAzimuth = Math.PI - 0.12;
-      lookAt.set(0.15, targetY, 1.2);
+      const shouldFaceBackdrop =
+        showPerson &&
+        (stageType === 'landscape' ||
+          stageType === 'street' ||
+          Boolean(shot.hasLandmarkBackdrop));
+      if (shouldFaceBackdrop) {
+        // 人物が奥(-Z)の景色・建物・ツリーを向くため、+Z側から背中越しに撮る
+        baseAzimuth = 0.1;
+        lookAt.set(
+          0.05,
+          targetY + (shot.hasLandmarkBackdrop ? 0.5 : 0.1),
+          -3.8
+        );
+      } else {
+        // 背後（-Z側）から背中越しに奥(+Z)の景色を撮る
+        baseAzimuth = Math.PI - 0.12;
+        lookAt.set(0.15, targetY, 1.2);
+      }
       break;
     }
     case 'side-profile': {
@@ -172,9 +213,9 @@ function evaluateCameraWorkPose(
       break;
     }
     case 'low-feet': {
-      // 足元・影を斜め横ローアングルから捉える
+      // 足元・影を斜め横アングルから捉える
       baseAzimuth = 0.65;
-      lookAt.set(0, 0.22, 0.15);
+      lookAt.set(0, targetY, 0.15);
       break;
     }
     case 'hands-detail': {
@@ -183,11 +224,15 @@ function evaluateCameraWorkPose(
       if (stageType === 'table') {
         lookAt.set(0.02, 0.96, 0.16);
         camY = angle === 'top-down' ? 1.85 : 1.18;
-        dist = angle === 'top-down' ? 0.55 : 0.95;
+        dist = angle === 'top-down' ? 0.85 : Math.max(1.05, dist * 0.72);
+      } else if (isTwoPerson) {
+        lookAt.set(0, 0.86, 0);
+        camY = 0.9;
+        dist = Math.max(1.55, dist * 0.95);
       } else {
-        lookAt.set(0.18, 1.02, 0.12);
-        camY = 1.18;
-        dist = 1.05;
+        lookAt.set(0.24, 0.92, 0.04);
+        camY = 0.96;
+        dist = Math.max(1.25, dist * 0.85);
       }
       break;
     }
@@ -216,8 +261,8 @@ function evaluateCameraWorkPose(
       baseAzimuth += (cameraAdjust.azimuthOffsetDeg * Math.PI) / 180;
     }
     if (typeof cameraAdjust.tiltOffset === 'number') {
-      lookAt.y += cameraAdjust.tiltOffset;
-      targetY += cameraAdjust.tiltOffset;
+      lookAt.y = Math.max(0.05, lookAt.y + cameraAdjust.tiltOffset);
+      targetY = Math.max(0.05, targetY + cameraAdjust.tiltOffset);
     }
     if (typeof cameraAdjust.rollOffsetDeg === 'number') {
       rollRad += (cameraAdjust.rollOffsetDeg * Math.PI) / 180;
@@ -248,9 +293,15 @@ function evaluateCameraWorkPose(
       break;
     }
     case 'dolly-in': {
-      const forward = lookAt.clone().sub(camPos).normalize();
-      const travel = Math.min(dist * 0.45, 1.35);
-      const step = THREE.MathUtils.lerp(-travel * 0.35, travel * 0.65, ease);
+      const toTarget = lookAt.clone().sub(camPos);
+      const curDist = toTarget.length();
+      const forward = toTarget.normalize();
+      const maxSafeTravel = Math.max(0, curDist - 0.85);
+      const rawTravel = Math.min(dist * 0.45, 1.35);
+      const step = Math.min(
+        maxSafeTravel,
+        THREE.MathUtils.lerp(-rawTravel * 0.3, rawTravel * 0.65, ease)
+      );
       camPos.addScaledVector(forward, step);
       break;
     }
@@ -314,9 +365,15 @@ function evaluateCameraWorkPose(
     }
     case 'dolly-tilt-up': {
       // 前進しながら空や建物の上部へ見上げる
-      const forward = lookAt.clone().sub(camPos).normalize();
-      const travel = Math.min(dist * 0.45, 1.3);
-      const step = THREE.MathUtils.lerp(-travel * 0.35, travel * 0.65, ease);
+      const toTarget = lookAt.clone().sub(camPos);
+      const curDist = toTarget.length();
+      const forward = toTarget.normalize();
+      const maxSafeTravel = Math.max(0, curDist - 0.85);
+      const rawTravel = Math.min(dist * 0.45, 1.3);
+      const step = Math.min(
+        maxSafeTravel,
+        THREE.MathUtils.lerp(-rawTravel * 0.3, rawTravel * 0.65, ease)
+      );
       camPos.addScaledVector(forward, step);
       lookAt.y = THREE.MathUtils.lerp(0.45, targetY + 1.15, ease);
       break;
@@ -533,8 +590,21 @@ function createArticulatedMannequin(opacity = 1.0, scale = 1.0): {
 function populateStageProps(
   stageGroup: THREE.Group,
   stageType: StageSceneType,
-  options: { showPerson: boolean; showSubActor: boolean }
-): { mainActor: THREE.Group | null; mainHead: THREE.Group | null } {
+  options: {
+    showPerson: boolean;
+    showSubActor: boolean;
+    isTwoPerson: boolean;
+    hasLandmark: boolean;
+    isSilhouetteForeground: boolean;
+    faceBackdrop: boolean;
+    isHoldingHands: boolean;
+  }
+): {
+  mainActor: THREE.Group | null;
+  partnerActor: THREE.Group | null;
+  mainHead: THREE.Group | null;
+  baseActorZ: number;
+} {
   while (stageGroup.children.length > 0) {
     stageGroup.remove(stageGroup.children[0]);
   }
@@ -559,17 +629,91 @@ function populateStageProps(
   });
 
   let mainActor: THREE.Group | null = null;
+  let partnerActor: THREE.Group | null = null;
   let mainHead: THREE.Group | null = null;
+  const baseActorZ = options.hasLandmark && options.showPerson ? 0.25 : 0;
 
   if (options.showPerson) {
-    const actor = createArticulatedMannequin(1.0, 1.0);
+    const actorOpacity = options.isSilhouetteForeground ? 0.88 : 1.0;
+    const actor = createArticulatedMannequin(actorOpacity, 1.0);
     mainActor = actor.root;
     mainHead = actor.headGroup;
+
+    if (options.isTwoPerson) {
+      const gapX = options.isHoldingHands ? 0.27 : 0.34;
+      mainActor.position.set(-gapX, 0, baseActorZ);
+      const partner = createArticulatedMannequin(actorOpacity, 0.94);
+      partnerActor = partner.root;
+      partnerActor.position.set(gapX, 0, baseActorZ);
+      if (options.faceBackdrop) {
+        mainActor.rotation.y = Math.PI;
+        partnerActor.rotation.y = Math.PI;
+      }
+      stageGroup.add(partnerActor);
+
+      // 繋ぐ手元ショット時は2人の間の手元に繋ぎ手ジョイントを添える
+      if (options.isHoldingHands) {
+        const handBridge = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.032, 0.032, 0.18, 10),
+          lightPropMat
+        );
+        handBridge.rotation.z = Math.PI / 2;
+        handBridge.position.set(0, 0.86, baseActorZ + 0.02);
+        stageGroup.add(handBridge);
+
+        const handKnot = new THREE.Mesh(
+          new THREE.SphereGeometry(0.048, 12, 12),
+          warmAccentMat
+        );
+        handKnot.position.set(0, 0.86, baseActorZ + 0.02);
+        stageGroup.add(handKnot);
+      }
+    } else if (options.faceBackdrop) {
+      mainActor.position.set(options.hasLandmark ? 0.2 : 0, 0, baseActorZ);
+      mainActor.rotation.y = Math.PI;
+    }
+
     stageGroup.add(mainActor);
   }
 
+  if (options.hasLandmark) {
+    const landmarkGroup = new THREE.Group();
+    const landmarkX = options.isTwoPerson ? 0.55 : options.showPerson ? -0.35 : 0;
+    landmarkGroup.position.set(landmarkX, 0, -4.6);
+
+    const towerBody = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.1, 0.62, 4.4, 8),
+      propMat
+    );
+    towerBody.position.y = 2.2;
+    landmarkGroup.add(towerBody);
+
+    for (const ring of [
+      { y: 1.35, r: 0.46 },
+      { y: 2.35, r: 0.34 },
+      { y: 3.3, r: 0.22 },
+    ]) {
+      const glowRing = new THREE.Mesh(
+        new THREE.TorusGeometry(ring.r, 0.025, 8, 24),
+        warmAccentMat
+      );
+      glowRing.rotation.x = Math.PI / 2;
+      glowRing.position.y = ring.y;
+      landmarkGroup.add(glowRing);
+    }
+
+    const topStar = new THREE.Mesh(
+      new THREE.SphereGeometry(0.14, 14, 14),
+      warmAccentMat
+    );
+    topStar.position.y = 4.52;
+    landmarkGroup.add(topStar);
+
+    stageGroup.add(landmarkGroup);
+  }
+
   if (stageType === 'person') {
-    if (options.showPerson && options.showSubActor) {
+    if (options.showPerson && options.showSubActor && !options.isTwoPerson) {
       const { root: subActor } = createArticulatedMannequin(0.48, 0.94);
       subActor.position.set(-0.42, 0, 0.48);
       subActor.rotation.y = 0.25;
@@ -732,7 +876,10 @@ function populateStageProps(
     chapelWindow.position.set(0, 1.05, -3.68);
     stageGroup.add(chapelWindow);
   } else if (stageType === 'table') {
-    if (mainActor) {
+    if (mainActor && partnerActor) {
+      mainActor.position.set(-0.36, -0.25, -0.42);
+      partnerActor.position.set(0.36, -0.25, -0.42);
+    } else if (mainActor) {
       mainActor.position.set(0, -0.25, -0.45);
     }
     const tableTop = new THREE.Mesh(
@@ -779,13 +926,14 @@ function populateStageProps(
     stageGroup.add(windowGlow);
   }
 
-  return { mainActor, mainHead };
+  return { mainActor, partnerActor, mainHead, baseActorZ };
 }
 
 export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
   shot,
   aspectRatio,
   subject,
+  projectPersonCount,
   externalProgress = null,
   isExternalPlaying = false,
   onUpdateCameraAdjust,
@@ -813,8 +961,26 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
 
   const cameraWork = getCameraWorkById(shot.cameraWorkId);
   const showPerson = isShotWithPerson(shot, subject);
+  const isTwoPerson =
+    showPerson &&
+    (shot.personCount === 2 ||
+      (shot.personCount === undefined &&
+        projectPersonCount === 2 &&
+        (shot.orientation === 'from-behind' ||
+          shot.orientation === 'front-view' ||
+          shot.orientation === 'side-profile')));
+  const hasLandmark = Boolean(shot.hasLandmarkBackdrop);
+  const isBackgroundFocus = shot.focusTarget === 'background';
+  const isSilhouetteForeground =
+    hasLandmark && showPerson && shot.orientation === 'from-behind';
+  const faceBackdrop =
+    showPerson &&
+    shot.orientation === 'from-behind' &&
+    (stageType === 'landscape' || stageType === 'street' || hasLandmark);
+  const isHoldingHands = isTwoPerson && shot.orientation === 'hands-detail';
   const showSubActor =
     showPerson &&
+    !isTwoPerson &&
     (shot.orientation === 'over-shoulder' ||
       subject === '恋人・パートナー' ||
       subject === '友達');
@@ -904,10 +1070,19 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
     scene.add(rimLight);
 
     const stageGroup = new THREE.Group();
-    const { mainActor, mainHead } = populateStageProps(stageGroup, stageType, {
-      showPerson,
-      showSubActor,
-    });
+    const { mainActor, partnerActor, mainHead, baseActorZ } = populateStageProps(
+      stageGroup,
+      stageType,
+      {
+        showPerson,
+        showSubActor,
+        isTwoPerson,
+        hasLandmark,
+        isSilhouetteForeground,
+        faceBackdrop,
+        isHoldingHands,
+      }
+    );
     scene.add(stageGroup);
 
     const overlayGroup = new THREE.Group();
@@ -917,7 +1092,14 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
       const pts: THREE.Vector3[] = [];
       for (let i = 0; i <= 40; i++) {
         const t = i / 40;
-        const pose = evaluateCameraWorkPose(shot, stageType, t, showPerson, adj);
+        const pose = evaluateCameraWorkPose(
+          shot,
+          stageType,
+          t,
+          showPerson,
+          isTwoPerson,
+          adj
+        );
         pts.push(pose.camPos);
       }
       return pts;
@@ -1049,6 +1231,7 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
         stageType,
         p,
         showPerson,
+        isTwoPerson,
         cameraAdjustRef.current
       );
 
@@ -1059,11 +1242,16 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
       }
 
       // 被写体の振り返り・歩行位置の更新
+      const actorForwardSign = faceBackdrop ? -1 : 1;
       if (mainHead) {
         mainHead.rotation.y = pose.actorHeadYaw;
       }
       if (mainActor && stageType !== 'table') {
-        mainActor.position.z = pose.actorWalkZ;
+        mainActor.position.z = baseActorZ + pose.actorWalkZ * actorForwardSign;
+      }
+      if (partnerActor && stageType !== 'table') {
+        partnerActor.position.z =
+          baseActorZ + pose.actorWalkZ * actorForwardSign;
       }
 
       shotCamera.position.copy(pose.camPos);
@@ -1106,6 +1294,35 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
         finderCtx.moveTo(0, (fHeight * 2) / 3);
         finderCtx.lineTo(fWidth, (fHeight * 2) / 3);
         finderCtx.stroke();
+
+        // 背景ピントやピント送りショット用の控えめなAFフォーカス枠
+        if (isBackgroundFocus || shot.cameraWorkId === 'rack-focus') {
+          const boxW = Math.round(fWidth * 0.24);
+          const boxH = Math.round(fHeight * 0.34);
+          const bx = Math.round(fWidth * 0.56 - boxW / 2);
+          const by = Math.round(fHeight * 0.36 - boxH / 2);
+          const c = 8;
+          finderCtx.strokeStyle = 'rgba(251, 191, 36, 0.85)';
+          finderCtx.lineWidth = 1.5;
+          finderCtx.beginPath();
+          // 左上
+          finderCtx.moveTo(bx, by + c);
+          finderCtx.lineTo(bx, by);
+          finderCtx.lineTo(bx + c, by);
+          // 右上
+          finderCtx.moveTo(bx + boxW - c, by);
+          finderCtx.lineTo(bx + boxW, by);
+          finderCtx.lineTo(bx + boxW, by + c);
+          // 右下
+          finderCtx.moveTo(bx + boxW, by + boxH - c);
+          finderCtx.lineTo(bx + boxW, by + boxH);
+          finderCtx.lineTo(bx + boxW - c, by + boxH);
+          // 左下
+          finderCtx.moveTo(bx + c, by + boxH);
+          finderCtx.lineTo(bx, by + boxH);
+          finderCtx.lineTo(bx, by + boxH - c);
+          finderCtx.stroke();
+        }
       }
 
       overlayGroup.visible = true;
@@ -1137,7 +1354,11 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
     shot.angle,
     shot.durationSec,
     shot.includesPerson,
+    shot.personCount,
+    shot.focusTarget,
+    shot.hasLandmarkBackdrop,
     subject,
+    projectPersonCount,
     aspectRatio,
     stageType,
   ]);
@@ -1315,14 +1536,23 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
         </div>
 
         <div className="lg:col-span-5 relative rounded-lg overflow-hidden bg-[#121317] border border-zinc-800 flex flex-col items-center justify-center p-2.5">
-          <div className="w-full flex items-center justify-between mb-1.5 px-0.5">
+          <div className="w-full flex items-center justify-between mb-1.5 px-0.5 gap-2">
             <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-zinc-200 truncate">
               <Eye className="w-3.5 h-3.5 text-amber-400 shrink-0" />
               {focalLabel || `${shot.focalLength} / ${shot.shotSize}`}
             </span>
-            <span className="text-[11px] font-mono text-zinc-400 shrink-0">
-              {shot.durationSec}s
-            </span>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {(isBackgroundFocus || shot.cameraWorkId === 'rack-focus') && (
+                <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/40 text-[10px] font-medium">
+                  {shot.cameraWorkId === 'rack-focus'
+                    ? 'ピント送り: 手前→奥'
+                    : 'ピント: 背景'}
+                </span>
+              )}
+              <span className="text-[11px] font-mono text-zinc-400">
+                {shot.durationSec}s
+              </span>
+            </div>
           </div>
 
           <div className="w-full flex-1 flex items-center justify-center bg-[#0d0e11] rounded border border-zinc-800/80 p-1.5">

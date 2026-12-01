@@ -9,6 +9,8 @@ export type AspectRatio = '16:9' | '9:16';
 export type ScopeMode = 'single-spot' | 'multi-spot';
 export type StageSceneType = 'person' | 'landscape' | 'street' | 'table';
 export type SpotWeight = 'main' | 'bridge' | 'skip';
+export type FocusTarget = 'subject' | 'background' | 'foreground';
+export type PersonCountMode = 1 | 2;
 
 export type SubjectOrientation =
   | 'landscape-only'
@@ -74,6 +76,9 @@ export interface ShotTemplate {
   transitionNote: string;
   stageType: StageSceneType;
   includesPerson?: boolean;
+  personCount?: 0 | 1 | 2;
+  focusTarget?: FocusTarget;
+  hasLandmarkBackdrop?: boolean;
   defaultCameraAdjust?: CameraAdjustment;
   sourceNote?: string;
   isCustom?: boolean;
@@ -115,6 +120,9 @@ export interface PlannedShot {
   transitionNote: string;
   stageType: StageSceneType;
   includesPerson?: boolean;
+  personCount?: 0 | 1 | 2;
+  focusTarget?: FocusTarget;
+  hasLandmarkBackdrop?: boolean;
   cameraAdjust?: CameraAdjustment;
   spotName?: string;
   spotTime?: string;
@@ -140,6 +148,7 @@ export interface Project {
   aspectRatio: AspectRatio;
   locationTags: string[];
   subject: string;
+  personCount?: PersonCountMode;
   songTitle?: string;
   durationSec: number;
   audioTrimStartSec?: number;

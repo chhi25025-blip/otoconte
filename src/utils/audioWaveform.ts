@@ -66,26 +66,38 @@ export function sliceWaveformForTrimRange(
     Math.max(0.08, Math.min(1, Number((p / maxInSlice).toFixed(3))))
   );
 
-  // 区間内でのサビ頭（音圧ジャンプ最大の箇所）を検出
+  // 区間内でのサビ頭（一瞬のスパイクではなく、前後数秒の持続的な音圧上昇が最大の箇所）を検出
   let bestIndex = Math.floor(sampleCount * 0.45);
   let bestScore = -1;
-  const minIdx = Math.floor(sampleCount * 0.2);
-  const maxIdx = Math.floor(sampleCount * 0.78);
+  const minIdx = Math.floor(sampleCount * 0.18);
+  const maxIdx = Math.floor(sampleCount * 0.76);
+  const lookBack = Math.max(4, Math.round(sampleCount * 0.14));
+  const lookAhead = Math.max(6, Math.round(sampleCount * 0.22));
 
   for (let i = minIdx; i <= maxIdx; i++) {
-    const prevAvg =
-      (peaks[Math.max(0, i - 3)] +
-        peaks[Math.max(0, i - 2)] +
-        peaks[Math.max(0, i - 1)]) /
-      3;
-    const nextAvg =
-      (peaks[i] +
-        peaks[Math.min(sampleCount - 1, i + 1)] +
-        peaks[Math.min(sampleCount - 1, i + 2)] +
-        peaks[Math.min(sampleCount - 1, i + 3)]) /
-      4;
-    const jump = nextAvg - prevAvg;
-    const score = nextAvg * 0.55 + Math.max(0, jump) * 1.35;
+    let prevSum = 0;
+    let prevCount = 0;
+    for (let k = Math.max(0, i - lookBack); k < i; k++) {
+      prevSum += peaks[k];
+      prevCount++;
+    }
+    const prevSustained = prevCount > 0 ? prevSum / prevCount : peaks[0] || 0.3;
+
+    let nextSum = 0;
+    let nextCount = 0;
+    for (let k = i; k < Math.min(sampleCount, i + lookAhead); k++) {
+      nextSum += peaks[k];
+      nextCount++;
+    }
+    const nextSustained = nextCount > 0 ? nextSum / nextCount : peaks[i] || 0.5;
+
+    const prevImmediate =
+      (peaks[Math.max(0, i - 2)] + peaks[Math.max(0, i - 1)]) / 2;
+    const localOnset = Math.max(0, peaks[i] - prevImmediate);
+    const sustainedJump = Math.max(0, nextSustained - prevSustained);
+    const score =
+      nextSustained * 0.65 + sustainedJump * 1.45 + localOnset * 0.2;
+
     if (score > bestScore) {
       bestScore = score;
       bestIndex = i;
