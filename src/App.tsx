@@ -3,6 +3,7 @@ import {
   ArrowDown,
   ArrowLeft,
   ArrowUp,
+  Bookmark,
   Bot,
   Camera,
   Check,
@@ -47,6 +48,7 @@ import {
 } from './data/knowledgeBase';
 import {
   AspectRatio,
+  CameraAdjustment,
   EmotionCurveType,
   FocalLengthOption,
   MotionIntensity,
@@ -56,10 +58,20 @@ import {
   ScopeMode,
   SectionRole,
   ShotSize,
+  ShotTemplate,
   SpotPlanItem,
   SpotWeight,
   ToneType,
 } from './types';
+import {
+  addCustomShotTemplates,
+  buildMvExtractionPrompt,
+  createCustomTemplateFromShot,
+  deleteCustomShotTemplate,
+  loadCustomShotTemplates,
+  parseMvShotPatternsFromText,
+  sanitizeCameraAdjust,
+} from './utils/customTemplates';
 import {
   extractWaveformFromFile,
   generateSyntheticWaveform,
@@ -196,6 +208,15 @@ export function App() {
   const [webMcpSupported, setWebMcpSupported] = useState<boolean>(false);
   const [webMcpTools, setWebMcpTools] = useState<WebMcpToolDefinition[]>([]);
 
+  // マイ構図・MV学習ライブラリ用ステート
+  const [customTemplates, setCustomTemplates] = useState<ShotTemplate[]>(() =>
+    loadCustomShotTemplates()
+  );
+  const [showMvLibraryModal, setShowMvLibraryModal] = useState<boolean>(false);
+  const [mvMemoInput, setMvMemoInput] = useState<string>('');
+  const [mvJsonInput, setMvJsonInput] = useState<string>('');
+  const [mvImportError, setMvImportError] = useState<string | null>(null);
+
   // ボード「曲・区間」タブでの保留中トリム範囲（ドラッグで試聴 → 明示ボタンでカット再生成）
   const [pendingTrimStartSec, setPendingTrimStartSec] = useState<number>(0);
   const [pendingClipDurationSec, setPendingClipDurationSec] =
@@ -209,8 +230,14 @@ export function App() {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const [isTimelinePlaying, setIsTimelinePlaying] = useState<boolean>(false);
   const [playheadSec, setPlayheadSec] = useState<number>(0);
+  const playheadSecRef = useRef<number>(0);
+  const [isScrubbingPlayhead, setIsScrubbingPlayhead] = useState<boolean>(false);
   const timelineBarRef = useRef<HTMLDivElement | null>(null);
   const isScrubbingPlayheadRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    playheadSecRef.current = playheadSec;
+  }, [playheadSec]);
 
   const boundaryDragRef = useRef<{
     leftShotIndex: number;
@@ -374,17 +401,27 @@ export function App() {
       if (!isScrubbingPlayheadRef.current) {
         if (activeAudioUrl && audioEl && !audioEl.paused) {
           const relSec = audioEl.currentTime - trimStart;
-          if (relSec >= clipDur) {
-            audioEl.currentTime = trimStart;
-            setPlayheadSec(0);
+          if (relSec >= clipDur || audioEl.ended) {
+            audioEl.pause();
+            playheadSecRef.current = clipDur;
+            setPlayheadSec(clipDur);
+            setIsTimelinePlaying(false);
+            return;
           } else {
-            setPlayheadSec(Math.max(0, Number(relSec.toFixed(2))));
+            const clampedRel = Math.max(0, Number(relSec.toFixed(2)));
+            playheadSecRef.current = clampedRel;
+            setPlayheadSec(clampedRel);
           }
         } else {
-          setPlayheadSec((prev) => {
-            const next = prev + dt;
-            return next >= clipDur ? 0 : Number(next.toFixed(2));
-          });
+          const next = playheadSecRef.current + dt;
+          if (next >= clipDur) {
+            playheadSecRef.current = clipDur;
+            setPlayheadSec(clipDur);
+            setIsTimelinePlaying(false);
+            return;
+          }
+          playheadSecRef.current = next;
+          setPlayheadSec(Number(next.toFixed(2)));
         }
       }
 
@@ -406,6 +443,7 @@ export function App() {
       0,
       Math.min(activeProject.durationSec, Number(targetSec.toFixed(2)))
     );
+    playheadSecRef.current = clamped;
     setPlayheadSec(clamped);
 
     const trimStart = activeProject.audioTrimStartSec || 0;
@@ -419,6 +457,18 @@ export function App() {
     if (targetTiming && selectedShotId !== targetTiming.shot.id) {
       setSelectedShotId(targetTiming.shot.id);
     }
+  };
+
+  const handleToggleTimelinePlay = () => {
+    if (!activeProject) return;
+    if (isTimelinePlaying) {
+      setIsTimelinePlaying(false);
+      return;
+    }
+    if (playheadSec >= activeProject.durationSec - 0.05) {
+      seekToSecond(0);
+    }
+    setIsTimelinePlaying(true);
   };
 
   const updatePlayheadFromClientX = (clientX: number) => {
@@ -435,6 +485,7 @@ export function App() {
   const handlePlayheadPointerDown = (e: React.PointerEvent<HTMLElement>) => {
     e.stopPropagation();
     isScrubbingPlayheadRef.current = true;
+    setIsScrubbingPlayhead(true);
     e.currentTarget.setPointerCapture(e.pointerId);
     updatePlayheadFromClientX(e.clientX);
   };
@@ -446,6 +497,7 @@ export function App() {
 
   const handlePlayheadPointerUp = () => {
     isScrubbingPlayheadRef.current = false;
+    setIsScrubbingPlayhead(false);
   };
 
   const triggerNotice = (msg: string) => {
@@ -489,6 +541,10 @@ export function App() {
             ...patch,
             shotSize: nextSize,
             focalLength: nextFocal,
+            cameraAdjust:
+              patch.cameraAdjust !== undefined
+                ? sanitizeCameraAdjust(patch.cameraAdjust)
+                : s.cameraAdjust,
             durationSec:
               patch.durationSec !== undefined
                 ? Math.max(1.0, Number(Number(patch.durationSec).toFixed(1)))
@@ -827,7 +883,11 @@ export function App() {
 
   const handleChangeMotionIntensity = (intensity: MotionIntensity) => {
     updateActiveProject((proj) => {
-      const updatedShots = applyMotionIntensityToShots(proj.shots, intensity);
+      const updatedShots = applyMotionIntensityToShots(
+        proj.shots,
+        intensity,
+        proj.subject
+      );
       return {
         ...proj,
         motionIntensity: intensity,
@@ -1127,6 +1187,60 @@ export function App() {
         patterns: { ...proj.patterns, [proj.selectedPattern]: nextShots },
       };
     });
+  };
+
+  const handleUpdateShotCameraAdjust = (
+    shotId: string,
+    adjust: CameraAdjustment | undefined
+  ) => {
+    updateActiveProject((proj) => {
+      const nextShots = proj.shots.map((s) =>
+        s.id === shotId ? { ...s, cameraAdjust: adjust } : s
+      );
+      return {
+        ...proj,
+        shots: nextShots,
+        patterns: { ...proj.patterns, [proj.selectedPattern]: nextShots },
+      };
+    });
+  };
+
+  const handleSaveShotAsCustomTemplate = (
+    shot: PlannedShot,
+    title: string,
+    sourceNote: string
+  ) => {
+    const tmpl = createCustomTemplateFromShot(shot, {
+      title,
+      sourceNote,
+      subject: activeProject?.subject,
+      locations: activeProject?.locationTags,
+      emotions: activeProject?.emotions,
+    });
+    const nextList = addCustomShotTemplates([tmpl]);
+    setCustomTemplates(nextList);
+    triggerNotice(`「${tmpl.shortTitle}」をマイ構図に保存しました`);
+  };
+
+  const handleImportMvTemplates = () => {
+    const res = parseMvShotPatternsFromText(mvJsonInput);
+    if (res.error || res.templates.length === 0) {
+      setMvImportError(res.error || '取り込めるショットが見つかりませんでした');
+      return;
+    }
+    const nextList = addCustomShotTemplates(res.templates);
+    setCustomTemplates(nextList);
+    setMvImportError(null);
+    setMvJsonInput('');
+    triggerNotice(
+      `参考MVから ${res.templates.length} 個の構図をライブラリに登録しました`
+    );
+  };
+
+  const handleDeleteCustomTemplate = (id: string) => {
+    const nextList = deleteCustomShotTemplate(id);
+    setCustomTemplates(nextList);
+    triggerNotice('マイ構図を削除しました');
   };
 
   const handleMoveShot = (index: number, direction: -1 | 1) => {
@@ -2015,6 +2129,24 @@ export function App() {
                         type="button"
                         onClick={() => {
                           setShowMoreMenu(false);
+                          setShowMvLibraryModal(true);
+                        }}
+                        className="w-full px-3.5 py-2 text-left flex items-center justify-between gap-2 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                      >
+                        <span className="inline-flex items-center gap-2">
+                          <Bookmark className="w-3.5 h-3.5 text-zinc-500" />
+                          マイ構図・MV学習
+                        </span>
+                        {customTemplates.length > 0 && (
+                          <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300">
+                            {customTemplates.length}
+                          </span>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowMoreMenu(false);
                           setShowWebMcpModal(true);
                         }}
                         className="w-full px-3.5 py-2 text-left flex items-center gap-2 hover:bg-zinc-100 dark:hover:bg-zinc-800"
@@ -2170,9 +2302,15 @@ export function App() {
                   <CameraWorkStudio3D
                     shot={selectedShot}
                     aspectRatio={activeProject.aspectRatio}
+                    subject={activeProject.subject}
                     externalProgress={
-                      playheadActiveInfo ? playheadActiveInfo.localProgress : null
+                      isTimelinePlaying || isScrubbingPlayhead
+                        ? (playheadActiveInfo?.localProgress ?? null)
+                        : null
                     }
+                    isExternalPlaying={isTimelinePlaying}
+                    onUpdateCameraAdjust={handleUpdateShotCameraAdjust}
+                    onSaveAsCustomTemplate={handleSaveShotAsCustomTemplate}
                     onClose={() => setShow3DStudio(false)}
                   />
                 )}
@@ -2208,7 +2346,7 @@ export function App() {
                         <div className="flex flex-wrap items-center gap-1.5">
                           <button
                             type="button"
-                            onClick={() => setIsTimelinePlaying((p) => !p)}
+                            onClick={handleToggleTimelinePlay}
                             className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg font-semibold transition ${
                               isTimelinePlaying
                                 ? 'bg-red-500 text-white'
@@ -2951,6 +3089,138 @@ export function App() {
               >
                 ボードに反映する
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* マイ構図・MV抽出学習ライブラリモーダル */}
+      {showMvLibraryModal && (
+        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white dark:bg-[#1c1e23] border border-zinc-200 dark:border-zinc-800 rounded-2xl max-w-2xl w-full p-5 sm:p-6 space-y-5 shadow-2xl my-8">
+            <div className="flex items-start justify-between gap-2">
+              <div className="space-y-1">
+                <h2 className="text-base sm:text-lg font-bold text-zinc-900 dark:text-white flex items-center gap-2">
+                  <Bookmark className="w-4 h-4 text-amber-500" />
+                  マイ構図・MV学習ライブラリ
+                </h2>
+                <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                  3Dで微調整して保存したマイ構図や、参考MVから抽出したショットを登録すると、次回の構成生成や「別案に変える」で優先提案されます。
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowMvLibraryModal(false)}
+                className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-700 dark:hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* 保存済み一覧 */}
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold text-zinc-800 dark:text-zinc-200">
+                  登録済みの構図（{customTemplates.length}件）
+                </span>
+              </div>
+
+              {customTemplates.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-zinc-200 dark:border-zinc-700 p-4 text-center text-xs text-zinc-500">
+                  まだ保存された構図はありません。3Dスタジオの「カメラ調整 → マイ構図として保存」か、下のMV取り込みから追加できます。
+                </div>
+              ) : (
+                <div className="max-h-48 overflow-y-auto divide-y divide-zinc-100 dark:divide-zinc-800 border border-zinc-200 dark:border-zinc-800 rounded-xl">
+                  {customTemplates.map((tmpl) => (
+                    <div
+                      key={tmpl.id}
+                      className="p-3 flex items-start justify-between gap-3 text-xs"
+                    >
+                      <div className="space-y-0.5 min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-semibold text-zinc-900 dark:text-zinc-100">
+                            {tmpl.shortTitle}
+                          </span>
+                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300">
+                            {SECTION_META[tmpl.role].label} · {tmpl.shotSize} ·{' '}
+                            {getCameraWorkById(tmpl.cameraWorkId).shortName}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-zinc-500 dark:text-zinc-400 line-clamp-1">
+                          {tmpl.text}
+                        </p>
+                        {tmpl.sourceNote && (
+                          <p className="text-[10px] text-amber-600 dark:text-amber-400">
+                            出典: {tmpl.sourceNote}
+                          </p>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteCustomTemplate(tmpl.id)}
+                        className="p-1.5 rounded-lg text-zinc-400 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-950/30 shrink-0"
+                        title="削除"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* MVから構図を取り込む */}
+            <div className="space-y-3 pt-3 border-t border-zinc-100 dark:border-zinc-800">
+              <div className="space-y-1.5">
+                <label className="text-xs font-semibold text-zinc-800 dark:text-zinc-200">
+                  1. 参考MVやスクショから構図を抽出する（ChatGPT / Gemini等）
+                </label>
+                <div className="flex flex-wrap gap-2">
+                  <input
+                    type="text"
+                    value={mvMemoInput}
+                    onChange={(e) => setMvMemoInput(e.target.value)}
+                    placeholder="参考MVの曲名・URL・使いたい場面メモ（任意）"
+                    className="flex-1 min-w-[200px] bg-zinc-50 dark:bg-[#141519] border border-zinc-200 dark:border-zinc-700 rounded-lg px-3 py-1.5 text-xs"
+                  />
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await navigator.clipboard.writeText(
+                        buildMvExtractionPrompt(mvMemoInput)
+                      );
+                      triggerNotice('MV構図抽出プロンプトをコピーしました');
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 shrink-0"
+                  >
+                    <Copy className="w-3.5 h-3.5" />
+                    抽出プロンプトをコピー
+                  </button>
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-xs font-semibold text-zinc-800 dark:text-zinc-200">
+                  2. 抽出されたJSONを貼り付けて登録
+                </label>
+                <textarea
+                  rows={4}
+                  value={mvJsonInput}
+                  onChange={(e) => setMvJsonInput(e.target.value)}
+                  placeholder="AIが出力した ```json ... ``` をそのまま貼り付け..."
+                  className="w-full bg-zinc-50 dark:bg-[#141519] border border-zinc-200 dark:border-zinc-700 rounded-lg p-2.5 text-xs font-mono"
+                />
+                {mvImportError && (
+                  <p className="text-xs text-red-500">{mvImportError}</p>
+                )}
+                <button
+                  type="button"
+                  onClick={handleImportMvTemplates}
+                  className="w-full py-2.5 rounded-xl text-xs font-semibold bg-amber-500 text-zinc-950 hover:bg-amber-400 transition"
+                >
+                  ライブラリに登録する
+                </button>
+              </div>
             </div>
           </div>
         </div>

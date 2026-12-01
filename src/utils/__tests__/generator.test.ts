@@ -1,14 +1,24 @@
 import { describe, expect, it } from 'vitest';
-import { getCameraWorkById } from '../../data/knowledgeBase';
+import {
+  PERSON_ORIENTATIONS,
+  focalMmToFovDeg,
+  getCameraWorkById,
+  isShotWithPerson,
+} from '../../data/knowledgeBase';
 import {
   GenerationInput,
   calculateSectionDurations,
   createInitialSampleProjects,
   generateAllPatterns,
+  generateShotsForPattern,
   parseAiResponseToShots,
   regenerateProjectForTrimRange,
   regenerateProjectFromAudio,
 } from '../generator';
+import {
+  createCustomTemplateFromShot,
+  parseMvShotPatternsFromText,
+} from '../customTemplates';
 import {
   SAMPLE_TABITOMO_SHARE_URL,
   analyzeSolarLighting,
@@ -129,5 +139,212 @@ describe('OtoConte v2.3 Composition Variety, Audio Trimming & Timeline Tests', (
     expect(parsedShots).not.toBeNull();
     expect(parsedShots?.[0].shotSize).toBe('超引き');
     expect(parsedShots?.[0].focalLength).toBe('16mm');
+  });
+
+  it('generates zero person-only shots when subject is 風景のみ while preserving cut rules', () => {
+    const landscapeInput: GenerationInput = {
+      title: '軽井沢の森と教会テスト',
+      scopeMode: 'single-spot',
+      aspectRatio: '16:9',
+      locationTags: ['山・高原', '神社・お寺'],
+      subject: '風景のみ',
+      durationSec: 30,
+      bpm: 96,
+      climaxDropSec: 13.5,
+      emotions: ['静か', 'シネマティック', 'ノスタルジック'],
+      tone: 'neutral',
+      emotionCurve: 'deepen',
+      motionIntensity: 'medium',
+    };
+
+    const patterns = generateAllPatterns(landscapeInput);
+    for (const key of ['A', 'B', 'C'] as const) {
+      const shots = patterns[key].shots;
+      const totalSec = Number(
+        shots.reduce((acc, s) => acc + s.durationSec, 0).toFixed(1)
+      );
+      expect(totalSec).toBe(30);
+
+      for (let i = 0; i < shots.length; i++) {
+        expect(isShotWithPerson(shots[i], '風景のみ')).toBe(false);
+        expect(shots[i].includesPerson).toBe(false);
+        expect(PERSON_ORIENTATIONS).not.toContain(shots[i].orientation);
+
+        if (i > 0) {
+          expect(shots[i].orientation).not.toBe(shots[i - 1].orientation);
+          expect(shots[i].shotSize).not.toBe(shots[i - 1].shotSize);
+        }
+      }
+    }
+  });
+
+  it('balances person shots and scenery/detail shots for human-subject vlogs', () => {
+    const patterns = generateAllPatterns(sampleInput);
+    for (const key of ['A', 'B', 'C'] as const) {
+      const shots = patterns[key].shots;
+      const personCount = shots.filter((s) =>
+        isShotWithPerson(s, sampleInput.subject)
+      ).length;
+      const nonPersonCount = shots.length - personCount;
+      const personRatio = personCount / shots.length;
+
+      expect(personRatio).toBeLessThanOrEqual(0.7);
+      expect(nonPersonCount / shots.length).toBeGreaterThanOrEqual(0.3);
+    }
+  });
+
+  it('uses diverse moving cameraworks without back-to-back repeats across medium and high intensities', () => {
+    for (const intensity of ['medium', 'high'] as const) {
+      const patterns = generateAllPatterns({
+        ...sampleInput,
+        motionIntensity: intensity,
+      });
+
+      for (const key of ['A', 'C'] as const) {
+        const shots = patterns[key].shots;
+        const movingIds = shots
+          .filter((s) => !getCameraWorkById(s.cameraWorkId).isStatic)
+          .map((s) => s.cameraWorkId);
+
+        if (movingIds.length >= 3) {
+          expect(new Set(movingIds).size).toBeGreaterThanOrEqual(3);
+        }
+
+        for (let i = 1; i < shots.length; i++) {
+          if (!getCameraWorkById(shots[i].cameraWorkId).isStatic) {
+            expect(shots[i].cameraWorkId).not.toBe(shots[i - 1].cameraWorkId);
+          }
+        }
+      }
+    }
+  });
+
+  it('converts focal length mm smoothly to monotonic FOV degrees', () => {
+    const fovs = [14, 24, 35, 50, 85, 105].map((mm) => focalMmToFovDeg(mm));
+    for (let i = 1; i < fovs.length; i++) {
+      expect(fovs[i]).toBeLessThan(fovs[i - 1]);
+    }
+    expect(focalMmToFovDeg(24)).toBeGreaterThan(50);
+    expect(focalMmToFovDeg(24)).toBeLessThan(56);
+    expect(focalMmToFovDeg(50)).toBeGreaterThan(25);
+    expect(focalMmToFovDeg(50)).toBeLessThan(29);
+    expect(focalMmToFovDeg(85)).toBeGreaterThan(15);
+    expect(focalMmToFovDeg(85)).toBeLessThan(18);
+  });
+
+  it('creates a reusable custom ShotTemplate from an adjusted PlannedShot', () => {
+    const baseShot = generateAllPatterns(sampleInput).A.shots[0];
+    const adjustedShot = {
+      ...baseShot,
+      orientation: 'landscape-only' as const,
+      includesPerson: false,
+      cameraAdjust: {
+        distanceScale: 1.25,
+        heightOffset: 0.4,
+        focalLengthMm: 28,
+        rollOffsetDeg: -8,
+      },
+    };
+
+    const tmpl = createCustomTemplateFromShot(adjustedShot, {
+      title: '軽井沢の並木マイ構図',
+      sourceNote: 'MV 1:12 テスト',
+      locations: ['山・高原'],
+    });
+
+    expect(tmpl.isCustom).toBe(true);
+    expect(tmpl.shortTitle).toBe('軽井沢の並木マイ構図');
+    expect(tmpl.sourceNote).toBe('MV 1:12 テスト');
+    expect(tmpl.includesPerson).toBe(false);
+    expect(tmpl.subjects).toContain('風景のみ');
+    expect(tmpl.defaultCameraAdjust).toEqual({
+      distanceScale: 1.25,
+      heightOffset: 0.4,
+      focalLengthMm: 28,
+      rollOffsetDeg: -8,
+    });
+  });
+
+  it('parses MV extraction JSON code blocks and rejects invalid input cleanly', () => {
+    const validRaw = `
+分析結果です：
+\`\`\`json
+[
+  {
+    "role": "peak",
+    "shortTitle": "街灯を軸に半円回り込み",
+    "text": "夜の教会の明かりを中心に回り込む",
+    "shotSize": "ミドル",
+    "defaultFocalLength": "35mm",
+    "orientation": "architecture-space",
+    "angle": "eye-level",
+    "cameraWorkId": "arc-circle",
+    "stageType": "street",
+    "includesPerson": false,
+    "defaultCameraAdjust": { "heightOffset": 0.25, "focalLengthMm": 40 },
+    "sourceNote": "参考MV 2:10"
+  }
+]
+\`\`\`
+`;
+    const parsed = parseMvShotPatternsFromText(validRaw);
+    expect(parsed.error).toBeUndefined();
+    expect(parsed.templates.length).toBe(1);
+    expect(parsed.templates[0].cameraWorkId).toBe('arc-circle');
+    expect(parsed.templates[0].includesPerson).toBe(false);
+    expect(parsed.templates[0].defaultCameraAdjust).toEqual({
+      heightOffset: 0.25,
+      focalLengthMm: 40,
+    });
+
+    const invalid = parseMvShotPatternsFromText('これはJSONではありません');
+    expect(invalid.templates.length).toBe(0);
+    expect(invalid.error).toBeTruthy();
+  });
+
+  it('prioritizes customTemplates in generation and preserves defaultCameraAdjust on adopted shots', () => {
+    const customPeak = {
+      id: 'custom-test-peak-mv',
+      role: 'peak' as const,
+      category: '全景' as const,
+      shortTitle: 'テスト用MVカスタムピーク構図',
+      text: 'カスタム登録されたピークテスト構図',
+      shotSize: '超引き' as const,
+      defaultFocalLength: '16mm' as const,
+      orientation: 'architecture-space' as const,
+      angle: 'low-angle' as const,
+      compositionRule: 'シンメトリー',
+      cameraWorkId: 'dolly-tilt-up',
+      locations: ['海', '汎用'],
+      subjects: ['恋人・パートナー', '風景のみ'],
+      emotions: ['切ない', 'きらきら'],
+      ambientNote: '環境音',
+      lightingNote: '逆光',
+      transitionNote: '次へ繋ぐ',
+      stageType: 'street' as const,
+      includesPerson: false,
+      isCustom: true,
+      defaultCameraAdjust: {
+        distanceScale: 0.85,
+        heightOffset: -0.3,
+        focalLengthMm: 18,
+      },
+    };
+
+    const shots = generateShotsForPattern(
+      {
+        ...sampleInput,
+        customTemplates: [customPeak],
+      },
+      'A'
+    );
+
+    const adopted = shots.find((s) => s.templateId === 'custom-test-peak-mv');
+    expect(adopted).toBeDefined();
+    expect(adopted?.cameraAdjust).toEqual({
+      distanceScale: 0.85,
+      heightOffset: -0.3,
+      focalLengthMm: 18,
+    });
   });
 });

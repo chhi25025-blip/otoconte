@@ -1,8 +1,11 @@
 import {
   CAMERA_WORKS,
+  NON_PERSON_ORIENTATIONS,
+  PERSON_ORIENTATIONS,
   SHOT_TEMPLATES,
   getCameraWorkById,
   getDefaultFocalForShotSize,
+  isShotWithPerson,
 } from '../data/knowledgeBase';
 import {
   AspectRatio,
@@ -29,6 +32,16 @@ import {
   sliceWaveformForTrimRange,
 } from './audioWaveform';
 import { SAMPLE_TABITOMO_SHARE_URL, parseTabitomoShareInput } from './tabitomo';
+import { loadCustomShotTemplates } from './customTemplates';
+
+export function getCombinedShotTemplates(
+  explicitCustom?: ShotTemplate[]
+): ShotTemplate[] {
+  const custom = explicitCustom ?? loadCustomShotTemplates();
+  if (custom.length === 0) return SHOT_TEMPLATES;
+  const customIds = new Set(custom.map((c) => c.id));
+  return [...custom, ...SHOT_TEMPLATES.filter((t) => !customIds.has(t.id))];
+}
 
 const PREF_STORAGE_KEY = 'otoconte_pref_scores_v2';
 
@@ -86,6 +99,7 @@ export interface GenerationInput {
   waveformPeaks?: number[];
   audioFileName?: string;
   isAudioDriven?: boolean;
+  customTemplates?: ShotTemplate[];
 }
 
 const SECTION_LABELS: Record<SectionRole, string> = {
@@ -151,11 +165,138 @@ export function calculateTargetAvgShotSec(
   return safeBpm < 95 ? 2.4 : 2.0;
 }
 
+const PERSON_ONLY_CAMERA_WORKS = new Set([
+  'tracking-side',
+  'tracking-behind',
+  'frame-in-out',
+]);
+
+function pickDiverseMovingCameraWork(
+  role: SectionRole,
+  template: ShotTemplate,
+  shotIndex: number,
+  prevCameraWorkId: string | null,
+  usedCameraWorkCounts: Record<string, number>,
+  isPersonShot: boolean,
+  emotions: string[],
+  patternKey?: PatternKey
+): string {
+  const candidatesByRolePerson: Record<SectionRole, string[]> = {
+    intro: [
+      'pan-slow',
+      'truck-slide',
+      'tilt-down',
+      'crane-rise',
+      'zoom-out',
+      'pedestal-down',
+      'dolly-in',
+    ],
+    build: [
+      'tracking-side',
+      'truck-slide',
+      'tracking-behind',
+      'dolly-tilt-up',
+      'pedestal-down',
+      'zoom-in',
+      'tilt-up',
+      'pan-slow',
+    ],
+    peak: [
+      'dolly-in',
+      'crane-rise',
+      'arc-circle',
+      'dolly-tilt-up',
+      'truck-slide',
+      'tracking-side',
+      'zoom-in',
+      'whip-pan',
+    ],
+    outro: ['dolly-back', 'zoom-out', 'tilt-up', 'pan-slow', 'pedestal-down'],
+  };
+
+  const candidatesByRoleScenic: Record<SectionRole, string[]> = {
+    intro: [
+      'pan-slow',
+      'truck-slide',
+      'tilt-down',
+      'zoom-out',
+      'pedestal-down',
+      'crane-rise',
+      'dolly-in',
+    ],
+    build: [
+      'truck-slide',
+      'dolly-tilt-up',
+      'pedestal-down',
+      'zoom-in',
+      'pan-slow',
+      'tilt-up',
+      'whip-pan',
+      'dolly-in',
+    ],
+    peak: [
+      'crane-rise',
+      'dolly-tilt-up',
+      'truck-slide',
+      'dolly-in',
+      'zoom-in',
+      'pan-slow',
+      'whip-pan',
+    ],
+    outro: ['dolly-back', 'zoom-out', 'pan-slow', 'pedestal-down', 'tilt-up'],
+  };
+
+  const rawPool = isPersonShot
+    ? candidatesByRolePerson[role]
+    : candidatesByRoleScenic[role];
+  const poolIds = isPersonShot
+    ? rawPool
+    : rawPool.filter((id) => !PERSON_ONLY_CAMERA_WORKS.has(id));
+
+  let bestId = poolIds[0] || 'dolly-in';
+  let bestScore = -99999;
+
+  poolIds.forEach((cwId, idx) => {
+    const cw = getCameraWorkById(cwId);
+    let score = 0;
+
+    if (cwId === prevCameraWorkId) score -= 1000;
+    if (cwId === 'arc-circle' && (usedCameraWorkCounts['arc-circle'] || 0) >= 1) {
+      score -= 1000;
+    }
+
+    score -= (usedCameraWorkCounts[cwId] || 0) * 35;
+
+    if (cwId === template.cameraWorkId) score += 14;
+    if (cw.goodForRoles.includes(role)) score += 6;
+    score += cw.goodForEmotions.filter((e) => emotions.includes(e)).length * 2.5;
+
+    if (
+      patternKey === 'C' &&
+      (cwId === 'whip-pan' || cwId === 'truck-slide' || cwId === 'zoom-in')
+    ) {
+      score += 5;
+    }
+    if (patternKey === 'B' && (cwId === 'pan-slow' || cwId === 'zoom-out' || cwId === 'dolly-back')) {
+      score += 4;
+    }
+
+    score += ((shotIndex * 7 + idx * 3) % 5) * 0.25;
+
+    if (score > bestScore) {
+      bestScore = score;
+      bestId = cwId;
+    }
+  });
+
+  return bestId;
+}
+
 /**
- * カメラワーク選定ロジック（motionIntensity に応じて動きの比率をコントロール）：
+ * カメラワーク選定ロジック（motionIntensity に応じて動きの比率をコントロールし、同じ動きの連続や偏りを防ぐ）：
  * - 'low' (控えめ): 約30%が動きあり
- * - 'medium' (標準・デフォルト): 約50〜55%が動きあり（FIXと動きが心地よく交互に並ぶ）
- * - 'high' (多め): 約75%が動きあり
+ * - 'medium' (標準・デフォルト): 約55%が動きあり（FIXと多彩な動きが交互に並ぶ）
+ * - 'high' (多め): 約78%が動きあり
  */
 function selectBalancedCameraWork(
   template: ShotTemplate,
@@ -166,7 +307,11 @@ function selectBalancedCameraWork(
   movingWorkUsedCount: number,
   maxMovingWorksAllowed: number,
   prevCameraWorkId: string | null,
-  intensity: MotionIntensity
+  intensity: MotionIntensity,
+  usedCameraWorkCounts: Record<string, number>,
+  isPersonShot: boolean,
+  emotions: string[] = [],
+  patternKey?: PatternKey
 ): { id: string; name: string; reason: string } {
   const fixWork = getCameraWorkById('fix');
 
@@ -181,10 +326,24 @@ function selectBalancedCameraWork(
 
   // サビ頭（ピーク1発目）は確実に動きのあるカメラワークを入れる
   if (isClimaxFirstShot) {
-    const peakWorkId =
-      !getCameraWorkById(template.cameraWorkId).isStatic
-        ? template.cameraWorkId
-        : 'dolly-in';
+    const tmplWork = getCameraWorkById(template.cameraWorkId);
+    const canUseTmplMove =
+      !tmplWork.isStatic &&
+      tmplWork.id !== prevCameraWorkId &&
+      (isPersonShot || !PERSON_ONLY_CAMERA_WORKS.has(tmplWork.id)) &&
+      (usedCameraWorkCounts[tmplWork.id] || 0) === 0;
+    const peakWorkId = canUseTmplMove
+      ? tmplWork.id
+      : pickDiverseMovingCameraWork(
+          'peak',
+          template,
+          shotIndex,
+          prevCameraWorkId,
+          usedCameraWorkCounts,
+          isPersonShot,
+          emotions,
+          patternKey
+        );
     const peakWork = getCameraWorkById(peakWorkId);
     return {
       id: peakWork.id,
@@ -194,20 +353,42 @@ function selectBalancedCameraWork(
   }
 
   const tmplWork = getCameraWorkById(template.cameraWorkId);
-
-  // すでに上限回数に達している場合は静止系（FIX / ピント送り / フレームインアウト）
-  if (movingWorkUsedCount >= maxMovingWorksAllowed) {
-    const staticId = tmplWork.isStatic ? tmplWork.id : 'fix';
+  const pickStaticWork = (): { id: string; name: string; reason: string } => {
+    const canUseRackFocus =
+      (template.orientation === 'foreground-reveal' ||
+        template.orientation === 'over-shoulder' ||
+        template.orientation === 'nature-detail') &&
+      prevCameraWorkId !== 'rack-focus' &&
+      (usedCameraWorkCounts['rack-focus'] || 0) < 2;
+    const canUseTmplStatic =
+      tmplWork.isStatic &&
+      tmplWork.id !== prevCameraWorkId &&
+      (isPersonShot || !PERSON_ONLY_CAMERA_WORKS.has(tmplWork.id));
+    const staticId = canUseTmplStatic
+      ? tmplWork.id
+      : canUseRackFocus
+        ? 'rack-focus'
+        : 'fix';
     const stWork = getCameraWorkById(staticId);
     return {
       id: stWork.id,
       name: stWork.name,
       reason: `${stWork.effect}`,
     };
+  };
+
+  // すでに上限回数に達している場合は静止系（FIX / ピント送り / フレームインアウト）
+  if (movingWorkUsedCount >= maxMovingWorksAllowed) {
+    return pickStaticWork();
   }
 
-  // テンプレート自体が動きワークを持っている場合はそのまま活かす（ただし直前と全く同じワークは避ける）
-  if (!tmplWork.isStatic && tmplWork.id !== prevCameraWorkId) {
+  // テンプレート自体が未使用の動きワークを持っている場合はそのまま活かす（人物なし時に人物専用ワークは除外）
+  if (
+    !tmplWork.isStatic &&
+    tmplWork.id !== prevCameraWorkId &&
+    (usedCameraWorkCounts[tmplWork.id] || 0) === 0 &&
+    (isPersonShot || !PERSON_ONLY_CAMERA_WORKS.has(tmplWork.id))
+  ) {
     return {
       id: tmplWork.id,
       name: tmplWork.name,
@@ -220,19 +401,20 @@ function selectBalancedCameraWork(
     !prevCameraWorkId || getCameraWorkById(prevCameraWorkId).isStatic;
   const shouldInjectMotion =
     intensity === 'high' ||
-    (intensity === 'medium' && (prevWasStatic || onsetStrength >= 0.14 || shotIndex % 2 === 1));
+    (intensity === 'medium' &&
+      (prevWasStatic || onsetStrength >= 0.14 || shotIndex % 2 === 1));
 
   if (shouldInjectMotion) {
-    // ロールと向きに合った動きカメラワークを選ぶ
-    const candidatesByRole: Record<SectionRole, string[]> = {
-      intro: ['pan-slow', 'tilt-down', 'crane-rise', 'dolly-in'],
-      build: ['tracking-side', 'tracking-behind', 'dolly-in', 'tilt-up'],
-      peak: ['dolly-in', 'crane-rise', 'arc-circle', 'tracking-side'],
-      outro: ['dolly-back', 'pan-slow', 'tilt-up'],
-    };
-    const poolIds = candidatesByRole[template.role] || ['dolly-in', 'pan-slow'];
-    const chosenId =
-      poolIds.find((id) => id !== prevCameraWorkId) || poolIds[0];
+    const chosenId = pickDiverseMovingCameraWork(
+      template.role,
+      template,
+      shotIndex,
+      prevCameraWorkId,
+      usedCameraWorkCounts,
+      isPersonShot,
+      emotions,
+      patternKey
+    );
     const chosenWork = getCameraWorkById(chosenId);
     return {
       id: chosenWork.id,
@@ -241,24 +423,12 @@ function selectBalancedCameraWork(
     };
   }
 
-  const staticId = tmplWork.isStatic ? tmplWork.id : 'fix';
-  const stWork = getCameraWorkById(staticId);
-  return {
-    id: stWork.id,
-    name: stWork.name,
-    reason: `${stWork.effect}`,
-  };
+  return pickStaticWork();
 }
 
 const ALL_ORIENTATIONS: SubjectOrientation[] = [
-  'landscape-only',
-  'side-profile',
-  'hands-detail',
-  'over-shoulder',
-  'low-feet',
-  'front-view',
-  'from-behind',
-  'look-back',
+  ...NON_PERSON_ORIENTATIONS,
+  ...PERSON_ORIENTATIONS,
 ];
 
 const ALL_SHOT_SIZES: ShotSize[] = [
@@ -309,15 +479,38 @@ export function generateShotsForPattern(
 
   const activeLocations =
     input.locationTags.length > 0 ? input.locationTags : ['海'];
-  const eligibleTemplates = SHOT_TEMPLATES.filter((t) => {
-    const locMatch =
-      t.locations.includes('汎用') ||
-      t.locations.some((loc) => activeLocations.includes(loc));
+  const isNonPersonSubject =
+    input.subject === '風景のみ' || input.subject === 'モノ・商品';
+  const allTemplates = getCombinedShotTemplates(input.customTemplates);
+
+  const subjectMatchedTemplates = allTemplates.filter((t) => {
     const subMatch = t.subjects.includes(input.subject);
-    return locMatch && subMatch;
+    if (!subMatch) return false;
+    if (isNonPersonSubject && isShotWithPerson(t, input.subject)) return false;
+    return true;
   });
 
+  const eligibleTemplates = subjectMatchedTemplates.filter(
+    (t) =>
+      t.locations.includes('汎用') ||
+      t.locations.some((loc) => activeLocations.includes(loc))
+  );
+
+  const pool =
+    eligibleTemplates.length >= 6
+      ? eligibleTemplates
+      : subjectMatchedTemplates.length > 0
+        ? subjectMatchedTemplates
+        : allTemplates;
+
   const usedTemplateIds = new Set<string>();
+  const usedCameraWorkCounts: Record<string, number> = {};
+  const maxPersonShots = isNonPersonSubject
+    ? 0
+    : Math.max(2, Math.floor(segments.length * 0.55));
+  let personShotCount = 0;
+  let consecutivePersonCount = 0;
+
   let prevCategory: string | null = null;
   let prevShotSize: ShotSize | null = null;
   let prevOrientation: SubjectOrientation | null = null;
@@ -357,14 +550,12 @@ export function generateShotsForPattern(
       }
     }
 
-    const pool =
-      eligibleTemplates.length >= 6 ? eligibleTemplates : SHOT_TEMPLATES;
-
     let bestTemplate = pool[0];
     let bestScore = -99999;
 
     for (const cand of pool) {
       let score = 0;
+      const candIsPerson = isShotWithPerson(cand, input.subject);
 
       if (cand.role === role) score += 18;
       else if (
@@ -377,11 +568,26 @@ export function generateShotsForPattern(
       }
 
       if (usedTemplateIds.has(cand.id)) score -= 500;
-      if (prevOrientation && cand.orientation === prevOrientation) score -= 80;
+      if (prevOrientation && cand.orientation === prevOrientation) score -= 85;
       if (prevShotSize && cand.shotSize === prevShotSize) score -= 45;
       if (prevCategory && cand.category === prevCategory) score -= 35;
       if (prevAngle && cand.angle !== prevAngle) score += 8;
       if (cand.shotSize === targetShotSize) score += 15;
+
+      // 人物ショット過多を防ぎ、風景・空間・質感・手元とバランスよく混在させる
+      if (!isNonPersonSubject) {
+        if (candIsPerson && personShotCount >= maxPersonShots) {
+          score -= 140;
+        }
+        if (candIsPerson && consecutivePersonCount >= 2) {
+          score -= 75;
+        } else if (!candIsPerson && consecutivePersonCount >= 2) {
+          score += 28;
+        }
+        if ((isFirstShot || isLastShot) && !candIsPerson) {
+          score += 14;
+        }
+      }
 
       score +=
         cand.emotions.filter((e) => input.emotions.includes(e)).length * 2.5;
@@ -389,23 +595,38 @@ export function generateShotsForPattern(
         cand.locations.filter((l) => l !== '汎用' && activeLocations.includes(l))
           .length * 3.5;
       score += (prefScores[cand.id] || 0) * 1.5;
+      if (cand.isCustom) score += 8;
 
-      if (isPreClimaxHold && cand.id === 'build-preclimax-back-hold')
-        score += 35;
-      if (isClimaxFirstShot && cand.id === 'peak-lookback-85mm') score += 28;
+      if (!isNonPersonSubject) {
+        if (isPreClimaxHold && cand.id === 'build-preclimax-back-hold')
+          score += 18;
+        if (isClimaxFirstShot && cand.id === 'peak-lookback-85mm') score += 18;
+      } else {
+        if (isPreClimaxHold && cand.id === 'build-preclimax-scenery-still')
+          score += 22;
+        if (
+          isClimaxFirstShot &&
+          (cand.id === 'peak-scenic-crane-reveal' ||
+            cand.id === 'peak-scenic-chapel-dollytilt')
+        ) {
+          score += 22;
+        }
+      }
+
       if (
         input.tone === 'dark' &&
         role === 'peak' &&
-        cand.id === 'peak-dark-dutch-closeup'
+        cand.id === 'peak-dark-dutch-closeup' &&
+        !isNonPersonSubject
       ) {
-        score += 25;
+        score += 22;
       }
       if (
         input.emotionCurve === 'light-ending' &&
         isLastShot &&
         cand.id === 'outro-light-dollyback'
       ) {
-        score += 30;
+        score += 28;
       }
 
       if (
@@ -417,6 +638,7 @@ export function generateShotsForPattern(
       if (
         patternKey === 'C' &&
         (cand.orientation === 'hands-detail' ||
+          cand.orientation === 'nature-detail' ||
           cand.orientation === 'low-feet' ||
           cand.orientation === 'side-profile')
       ) {
@@ -438,10 +660,32 @@ export function generateShotsForPattern(
         ALL_SHOT_SIZES.find((sz) => sz !== prevShotSize) || targetShotSize;
     }
 
+    const templateHasPerson = isShotWithPerson(bestTemplate, input.subject);
     let finalOrientation: SubjectOrientation = bestTemplate.orientation;
     if (prevOrientation && finalOrientation === prevOrientation) {
+      const orientationCandidates =
+        isNonPersonSubject || !templateHasPerson
+          ? NON_PERSON_ORIENTATIONS
+          : ALL_ORIENTATIONS;
       finalOrientation =
-        ALL_ORIENTATIONS.find((o) => o !== prevOrientation) || 'side-profile';
+        orientationCandidates.find((o) => o !== prevOrientation) ||
+        'landscape-only';
+    }
+
+    const finalIncludesPerson = isShotWithPerson(
+      {
+        orientation: finalOrientation,
+        includesPerson: bestTemplate.includesPerson,
+        stageType: bestTemplate.stageType,
+      },
+      input.subject
+    );
+
+    if (finalIncludesPerson) {
+      personShotCount++;
+      consecutivePersonCount++;
+    } else {
+      consecutivePersonCount = 0;
     }
 
     prevShotSize = finalShotSize;
@@ -462,9 +706,15 @@ export function generateShotsForPattern(
       movingWorkUsedCount,
       maxMovingWorksAllowed,
       prevCameraWorkId,
-      intensity
+      intensity,
+      usedCameraWorkCounts,
+      finalIncludesPerson,
+      input.emotions,
+      patternKey
     );
 
+    usedCameraWorkCounts[cwInfo.id] =
+      (usedCameraWorkCounts[cwInfo.id] || 0) + 1;
     const isMoving = !getCameraWorkById(cwInfo.id).isStatic;
     if (isMoving) movingWorkUsedCount++;
     prevCameraWorkId = cwInfo.id;
@@ -507,6 +757,10 @@ export function generateShotsForPattern(
           : bestTemplate.lightingNote,
       transitionNote: bestTemplate.transitionNote,
       stageType: bestTemplate.stageType,
+      includesPerson: finalIncludesPerson,
+      cameraAdjust: bestTemplate.defaultCameraAdjust
+        ? { ...bestTemplate.defaultCameraAdjust }
+        : undefined,
       spotName: assignedSpot?.name,
       spotTime: assignedSpot?.arrivalTime,
       energyLevel: seg.energyLevel,
@@ -575,7 +829,8 @@ export function generateAllPatterns(
  */
 export function applyMotionIntensityToShots(
   shots: PlannedShot[],
-  intensity: MotionIntensity
+  intensity: MotionIntensity,
+  subject?: string
 ): PlannedShot[] {
   const ratioMap: Record<MotionIntensity, number> = {
     low: 0.28,
@@ -585,7 +840,9 @@ export function applyMotionIntensityToShots(
   const maxMoving = Math.max(1, Math.round(shots.length * ratioMap[intensity]));
   let movingUsed = 0;
   let prevCwId: string | null = null;
+  const usedCounts: Record<string, number> = {};
 
+  const allTemplates = getCombinedShotTemplates();
   return shots.map((s, idx) => {
     const nextShot = shots[idx + 1];
     const isPreClimaxHold = s.section === 'build' && nextShot?.section === 'peak';
@@ -593,7 +850,8 @@ export function applyMotionIntensityToShots(
       s.section === 'peak' && (idx === 0 || shots[idx - 1]?.section !== 'peak');
 
     const tmpl =
-      SHOT_TEMPLATES.find((t) => t.id === s.templateId) || SHOT_TEMPLATES[0];
+      allTemplates.find((t) => t.id === s.templateId) || allTemplates[0];
+    const isPersonShot = isShotWithPerson(s, subject);
 
     const cwInfo = selectBalancedCameraWork(
       tmpl,
@@ -604,9 +862,12 @@ export function applyMotionIntensityToShots(
       movingUsed,
       maxMoving,
       prevCwId,
-      intensity
+      intensity,
+      usedCounts,
+      isPersonShot
     );
 
+    usedCounts[cwInfo.id] = (usedCounts[cwInfo.id] || 0) + 1;
     if (!getCameraWorkById(cwInfo.id).isStatic) {
       movingUsed++;
     }
@@ -743,9 +1004,22 @@ export function getNextSwapShot(
       ? allCurrentShots[currentIdx + 1]
       : null;
 
-  const pool = SHOT_TEMPLATES.filter((t) => t.id !== currentShot.templateId);
+  const allTemplates = getCombinedShotTemplates();
+  const isNonPersonSubject =
+    project.subject === '風景のみ' || project.subject === 'モノ・商品';
+  const filteredBySubject = allTemplates.filter((t) => {
+    if (t.id === currentShot.templateId) return false;
+    if (isNonPersonSubject) {
+      return t.subjects.includes(project.subject) && !isShotWithPerson(t, project.subject);
+    }
+    return true;
+  });
+  const pool =
+    filteredBySubject.length > 0
+      ? filteredBySubject
+      : allTemplates.filter((t) => t.id !== currentShot.templateId);
 
-  let bestCand = pool[0] || SHOT_TEMPLATES[0];
+  let bestCand = pool[0] || allTemplates[0];
   let bestScore = -9999;
 
   for (const cand of pool) {
@@ -804,6 +1078,10 @@ export function getNextSwapShot(
     lightingNote: bestCand.lightingNote,
     transitionNote: bestCand.transitionNote,
     stageType: bestCand.stageType,
+    includesPerson: isShotWithPerson(bestCand, project.subject),
+    cameraAdjust: bestCand.defaultCameraAdjust
+      ? { ...bestCand.defaultCameraAdjust }
+      : undefined,
   };
 }
 
@@ -827,8 +1105,8 @@ export function buildAiConsultationPrompt(
 
   return `あなたはシネマティックVlogの撮影監督です。以下の絵コンテを私の要望に合わせて調整してください。
 【鉄則】
-1. 同じようなカットが2連続しないよう、隣り合うカットでは必ず orientation（from-behind / side-profile / look-back / front-view / over-shoulder / low-feet / hands-detail / landscape-only）、shotSize（超引き / 引き / ミドル / 寄り / 超寄り）、angle（eye-level / low-angle / ground-level / high-angle / top-down / dutch-angle）を変えてください。
-2. カメラワークは静止系（fix / rack-focus / frame-in-out）と動き系（dolly-in / tracking-side / pan-slow / crane-rise / arc-circle等）をバランスよく配置してください。
+1. 同じようなカットが2連続しないよう、隣り合うカットでは必ず orientation（landscape-only / architecture-space / nature-detail / foreground-reveal / from-behind / side-profile / look-back / front-view / over-shoulder / low-feet / hands-detail）、shotSize（超引き / 引き / ミドル / 寄り / 超寄り）、angle（eye-level / low-angle / ground-level / high-angle / top-down / dutch-angle）を変えてください。
+2. カメラワークは静止系（fix / rack-focus / frame-in-out）と動き系（dolly-in / truck-slide / dolly-tilt-up / zoom-in / zoom-out / pedestal-down / tracking-side / pan-slow / crane-rise / arc-circle / whip-pan等）をバランスよく配置してください。
 
 【条件】
 - タイトル: ${project.title} (${project.aspectRatio} / ${project.durationSec}秒 / サビ頭: ${project.climaxDropSec || '自動'}秒)

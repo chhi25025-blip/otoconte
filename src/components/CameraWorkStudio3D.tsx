@@ -1,22 +1,29 @@
 import React, { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import {
+  BookmarkPlus,
   Camera,
   Eye,
   Minimize2,
   Pause,
   Play,
   RotateCcw,
+  SlidersHorizontal,
   Users,
 } from 'lucide-react';
 import {
   FOCAL_LENGTH_OPTIONS,
   ORIENTATION_LABELS,
+  focalMmToFovDeg,
   formatFocalLengthBadge,
+  formatFocalMmBadge,
   getCameraWorkById,
+  getDefaultFocalMm,
+  isShotWithPerson,
 } from '../data/knowledgeBase';
 import {
   AspectRatio,
+  CameraAdjustment,
   PlannedShot,
   StageSceneType,
 } from '../types';
@@ -24,8 +31,12 @@ import {
 interface CameraWorkStudio3DProps {
   shot: PlannedShot;
   aspectRatio: AspectRatio;
+  subject?: string;
   /** タイムライン全体の再生中に渡される、現在のカット内の進行度 (0.0〜1.0) */
   externalProgress?: number | null;
+  isExternalPlaying?: boolean;
+  onUpdateCameraAdjust?: (shotId: string, adjust: CameraAdjustment | undefined) => void;
+  onSaveAsCustomTemplate?: (shot: PlannedShot, title: string, sourceNote: string) => void;
   onClose?: () => void;
 }
 
@@ -46,7 +57,9 @@ interface PoseEval {
 function evaluateCameraWorkPose(
   shot: PlannedShot,
   stageType: StageSceneType,
-  p: number
+  p: number,
+  showPerson: boolean,
+  cameraAdjust?: CameraAdjustment
 ): PoseEval {
   const ease = p * p * (3 - 2 * p);
   const {
@@ -60,7 +73,10 @@ function evaluateCameraWorkPose(
   const focalMeta =
     FOCAL_LENGTH_OPTIONS.find((f) => f.value === focalLength) ||
     FOCAL_LENGTH_OPTIONS[2];
-  let fov = focalMeta.fovDeg;
+  let fov =
+    typeof cameraAdjust?.focalLengthMm === 'number'
+      ? focalMmToFovDeg(cameraAdjust.focalLengthMm)
+      : focalMeta.fovDeg;
 
   // 1. ショットサイズ（5段階）によるカメラ距離の明確な差
   let dist = 2.6;
@@ -107,9 +123,27 @@ function evaluateCameraWorkPose(
 
   switch (orientation) {
     case 'landscape-only': {
-      // 人物は端に小さく、奥の山・水平線を見せる
-      baseAzimuth = 0.25;
-      lookAt.set(-0.6, targetY + 0.35, -1.8);
+      // 人物なしの風景・水平線・山並みを正面奥へ広く収める
+      baseAzimuth = 0.12;
+      lookAt.set(-0.3, targetY + 0.35, -3.2);
+      break;
+    }
+    case 'architecture-space': {
+      // 並木道・アーチ・教会など建物の消失点（-Z）へ正対させる
+      baseAzimuth = 0.0;
+      lookAt.set(0, targetY + 0.25, -3.6);
+      break;
+    }
+    case 'nature-detail': {
+      // 手前の木々・水面・岩のディテール寄り
+      baseAzimuth = 0.28;
+      lookAt.set(-0.55, angle === 'high-angle' ? 0.35 : 0.72, -0.5);
+      break;
+    }
+    case 'foreground-reveal': {
+      // 左手前の木・柱を前ボケにかすめながら奥の景色へ視線を抜く
+      baseAzimuth = -0.32;
+      lookAt.set(0.25, targetY + 0.15, -2.8);
       break;
     }
     case 'from-behind': {
@@ -147,7 +181,7 @@ function evaluateCameraWorkPose(
       // 手元・テーブル上の小物をクローズアップ
       baseAzimuth = 0.35;
       if (stageType === 'table') {
-        lookAt.set(-0.05, 0.96, 0.16);
+        lookAt.set(0.02, 0.96, 0.16);
         camY = angle === 'top-down' ? 1.85 : 1.18;
         dist = angle === 'top-down' ? 0.55 : 0.95;
       } else {
@@ -159,9 +193,34 @@ function evaluateCameraWorkPose(
     }
     case 'front-view':
     default: {
-      baseAzimuth = 0.18;
-      lookAt.set(0, targetY, 0);
+      if (!showPerson) {
+        baseAzimuth = 0.1;
+        lookAt.set(0, targetY + 0.2, -2.8);
+      } else {
+        baseAzimuth = 0.18;
+        lookAt.set(0, targetY, 0);
+      }
       break;
+    }
+  }
+
+  // スライダーによる手動微調整の適用
+  if (cameraAdjust) {
+    if (typeof cameraAdjust.distanceScale === 'number') {
+      dist *= Math.max(0.5, Math.min(1.8, cameraAdjust.distanceScale));
+    }
+    if (typeof cameraAdjust.heightOffset === 'number') {
+      camY = Math.max(0.15, camY + cameraAdjust.heightOffset);
+    }
+    if (typeof cameraAdjust.azimuthOffsetDeg === 'number') {
+      baseAzimuth += (cameraAdjust.azimuthOffsetDeg * Math.PI) / 180;
+    }
+    if (typeof cameraAdjust.tiltOffset === 'number') {
+      lookAt.y += cameraAdjust.tiltOffset;
+      targetY += cameraAdjust.tiltOffset;
+    }
+    if (typeof cameraAdjust.rollOffsetDeg === 'number') {
+      rollRad += (cameraAdjust.rollOffsetDeg * Math.PI) / 180;
     }
   }
 
@@ -189,13 +248,17 @@ function evaluateCameraWorkPose(
       break;
     }
     case 'dolly-in': {
-      const d = THREE.MathUtils.lerp(dist * 1.32, dist * 0.72, ease);
-      camPos.set(Math.sin(baseAzimuth) * d, camY, Math.cos(baseAzimuth) * d);
+      const forward = lookAt.clone().sub(camPos).normalize();
+      const travel = Math.min(dist * 0.45, 1.35);
+      const step = THREE.MathUtils.lerp(-travel * 0.35, travel * 0.65, ease);
+      camPos.addScaledVector(forward, step);
       break;
     }
     case 'dolly-back': {
-      const d = THREE.MathUtils.lerp(dist * 0.7, dist * 1.38, ease);
-      camPos.set(Math.sin(baseAzimuth) * d, camY, Math.cos(baseAzimuth) * d);
+      const forward = lookAt.clone().sub(camPos).normalize();
+      const travel = Math.min(dist * 0.5, 1.45);
+      const step = THREE.MathUtils.lerp(travel * 0.5, -travel * 0.65, ease);
+      camPos.addScaledVector(forward, step);
       break;
     }
     case 'tracking-side': {
@@ -215,16 +278,16 @@ function evaluateCameraWorkPose(
       break;
     }
     case 'pan-slow': {
-      const panOffset = THREE.MathUtils.lerp(-1.1, 1.1, ease);
+      const panOffset = THREE.MathUtils.lerp(-1.25, 1.25, ease);
       lookAt.x += panOffset;
       break;
     }
     case 'tilt-up': {
-      lookAt.y = THREE.MathUtils.lerp(0.2, targetY + 0.85, ease);
+      lookAt.y = THREE.MathUtils.lerp(0.2, targetY + 0.95, ease);
       break;
     }
     case 'tilt-down': {
-      lookAt.y = THREE.MathUtils.lerp(targetY + 0.85, targetY - 0.2, ease);
+      lookAt.y = THREE.MathUtils.lerp(targetY + 0.95, targetY - 0.15, ease);
       break;
     }
     case 'crane-rise': {
@@ -238,11 +301,61 @@ function evaluateCameraWorkPose(
       camPos.set(Math.sin(arcAz) * dist, camY, Math.cos(arcAz) * dist);
       break;
     }
+    case 'truck-slide': {
+      // 視線に対して真横へスライドし、前ボケとの視差(パララックス)を作る
+      const forward = lookAt.clone().sub(camPos).normalize();
+      const right = new THREE.Vector3()
+        .crossVectors(forward, new THREE.Vector3(0, 1, 0))
+        .normalize();
+      const slide = THREE.MathUtils.lerp(-1.25, 1.25, ease);
+      camPos.addScaledVector(right, slide);
+      lookAt.addScaledVector(right, slide * 0.28);
+      break;
+    }
+    case 'dolly-tilt-up': {
+      // 前進しながら空や建物の上部へ見上げる
+      const forward = lookAt.clone().sub(camPos).normalize();
+      const travel = Math.min(dist * 0.45, 1.3);
+      const step = THREE.MathUtils.lerp(-travel * 0.35, travel * 0.65, ease);
+      camPos.addScaledVector(forward, step);
+      lookAt.y = THREE.MathUtils.lerp(0.45, targetY + 1.15, ease);
+      break;
+    }
+    case 'zoom-in': {
+      // 立ち位置は動かさず画角だけゆっくり狭めて寄る
+      const startFov = Math.min(72, fov * 1.32);
+      const endFov = Math.max(14, fov * 0.65);
+      fov = THREE.MathUtils.lerp(startFov, endFov, ease);
+      break;
+    }
+    case 'zoom-out': {
+      // 寄りの画角から立ち位置固定でゆっくり広げる
+      const startFov = Math.max(14, fov * 0.65);
+      const endFov = Math.min(75, fov * 1.35);
+      fov = THREE.MathUtils.lerp(startFov, endFov, ease);
+      break;
+    }
+    case 'pedestal-down': {
+      // 目線の高さから低い位置へカメラを降ろす
+      camPos.y = THREE.MathUtils.lerp(1.78, 0.42, ease);
+      lookAt.y = THREE.MathUtils.lerp(1.45, 0.55, ease);
+      break;
+    }
+    case 'whip-pan': {
+      // 前半は落ち着いて構え、終盤35%で素早く横パン転換する
+      const whipT = p < 0.65 ? 0 : Math.pow((p - 0.65) / 0.35, 3);
+      lookAt.x += whipT * 3.2;
+      break;
+    }
     default:
       break;
   }
 
-  const focalLabel = `${formatFocalLengthBadge(focalLength)} / ${shotSize} / ${ORIENTATION_LABELS[orientation].split(' ')[0]}`;
+  const focalText =
+    typeof cameraAdjust?.focalLengthMm === 'number'
+      ? formatFocalMmBadge(cameraAdjust.focalLengthMm)
+      : formatFocalLengthBadge(focalLength);
+  const focalLabel = `${focalText} / ${shotSize} / ${ORIENTATION_LABELS[orientation].split(' ')[0]}`;
 
   return {
     camPos,
@@ -419,8 +532,9 @@ function createArticulatedMannequin(opacity = 1.0, scale = 1.0): {
 
 function populateStageProps(
   stageGroup: THREE.Group,
-  stageType: StageSceneType
-): { mainActor: THREE.Group; mainHead: THREE.Group } {
+  stageType: StageSceneType,
+  options: { showPerson: boolean; showSubActor: boolean }
+): { mainActor: THREE.Group | null; mainHead: THREE.Group | null } {
   while (stageGroup.children.length > 0) {
     stageGroup.remove(stageGroup.children[0]);
   }
@@ -435,62 +549,194 @@ function populateStageProps(
     roughness: 0.55,
     metalness: 0.1,
   });
+  const foliageMat = new THREE.MeshStandardMaterial({
+    color: 0x2c4438,
+    roughness: 0.82,
+    metalness: 0.05,
+  });
+  const warmAccentMat = new THREE.MeshBasicMaterial({
+    color: 0xfbbf24,
+  });
 
-  const { root: mainActor, headGroup: mainHead } = createArticulatedMannequin(
-    1.0,
-    1.0
-  );
-  stageGroup.add(mainActor);
+  let mainActor: THREE.Group | null = null;
+  let mainHead: THREE.Group | null = null;
+
+  if (options.showPerson) {
+    const actor = createArticulatedMannequin(1.0, 1.0);
+    mainActor = actor.root;
+    mainHead = actor.headGroup;
+    stageGroup.add(mainActor);
+  }
 
   if (stageType === 'person') {
-    const { root: subActor } = createArticulatedMannequin(0.48, 0.94);
-    subActor.position.set(-0.42, 0, 0.48);
-    subActor.rotation.y = 0.25;
-    stageGroup.add(subActor);
+    if (options.showPerson && options.showSubActor) {
+      const { root: subActor } = createArticulatedMannequin(0.48, 0.94);
+      subActor.position.set(-0.42, 0, 0.48);
+      subActor.rotation.y = 0.25;
+      stageGroup.add(subActor);
+    } else if (!options.showPerson) {
+      // 人物非表示時は木製ベンチ＋木立を配置して空ステージを避ける
+      const benchSeat = new THREE.Mesh(
+        new THREE.BoxGeometry(1.4, 0.08, 0.45),
+        lightPropMat
+      );
+      benchSeat.position.set(0, 0.48, -1.2);
+      stageGroup.add(benchSeat);
+
+      const benchBack = new THREE.Mesh(
+        new THREE.BoxGeometry(1.4, 0.42, 0.06),
+        lightPropMat
+      );
+      benchBack.position.set(0, 0.72, -1.4);
+      stageGroup.add(benchBack);
+
+      for (const side of [-1, 1]) {
+        const treeTrunk = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.06, 0.08, 1.5, 10),
+          propMat
+        );
+        treeTrunk.position.set(side * 1.4, 0.75, -1.6);
+        stageGroup.add(treeTrunk);
+        const treeCrown = new THREE.Mesh(
+          new THREE.ConeGeometry(0.55, 1.6, 8),
+          foliageMat
+        );
+        treeCrown.position.set(side * 1.4, 1.85, -1.6);
+        stageGroup.add(treeCrown);
+      }
+    }
   } else if (stageType === 'landscape') {
+    // 遠景の山並み（5峰）
     const mountainCoords = [
-      { x: -3.2, z: -4.2, r: 2.2, h: 2.6 },
-      { x: -0.6, z: -4.8, r: 2.8, h: 3.3 },
-      { x: 2.4, z: -4.4, r: 2.4, h: 2.9 },
+      { x: -4.2, z: -5.2, r: 2.3, h: 2.7, mat: propMat },
+      { x: -1.8, z: -5.8, r: 2.8, h: 3.6, mat: lightPropMat },
+      { x: 0.5, z: -5.4, r: 3.0, h: 3.1, mat: propMat },
+      { x: 2.9, z: -5.6, r: 2.5, h: 3.4, mat: lightPropMat },
+      { x: 4.8, z: -5.0, r: 2.1, h: 2.4, mat: propMat },
     ];
     for (const m of mountainCoords) {
-      const cone = new THREE.Mesh(new THREE.ConeGeometry(m.r, m.h, 6), propMat);
+      const cone = new THREE.Mesh(new THREE.ConeGeometry(m.r, m.h, 6), m.mat);
       cone.position.set(m.x, m.h / 2, m.z);
       stageGroup.add(cone);
     }
+
+    // 太陽・夕日グロー球
+    const sunOrb = new THREE.Mesh(
+      new THREE.SphereGeometry(0.32, 16, 16),
+      warmAccentMat
+    );
+    sunOrb.position.set(-1.6, 2.7, -6.2);
+    stageGroup.add(sunOrb);
+
+    // 湖面・水面プレート
+    const waterGeo = new THREE.PlaneGeometry(10, 4.2);
+    waterGeo.rotateX(-Math.PI / 2);
+    const waterMat = new THREE.MeshStandardMaterial({
+      color: 0x1f3448,
+      roughness: 0.25,
+      metalness: 0.35,
+      transparent: true,
+      opacity: 0.85,
+    });
+    const water = new THREE.Mesh(waterGeo, waterMat);
+    water.position.set(0, 0.012, -2.9);
+    stageGroup.add(water);
+
+    // 前ボケ・パララックス用の針葉樹シルエット（左右に余裕を持って配置）
+    const treePlacements = [
+      { x: -1.55, z: -0.5, s: 1.0 },
+      { x: -2.2, z: -2.0, s: 1.15 },
+      { x: 1.65, z: -0.7, s: 1.05 },
+      { x: 2.4, z: -2.2, s: 1.2 },
+    ];
+    for (const t of treePlacements) {
+      const trunk = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.05 * t.s, 0.08 * t.s, 1.3 * t.s, 8),
+        propMat
+      );
+      trunk.position.set(t.x, 0.65 * t.s, t.z);
+      stageGroup.add(trunk);
+
+      const foliage = new THREE.Mesh(
+        new THREE.ConeGeometry(0.45 * t.s, 1.75 * t.s, 8),
+        foliageMat
+      );
+      foliage.position.set(t.x, 1.65 * t.s, t.z);
+      stageGroup.add(foliage);
+    }
+
+    // 近景の岩・低木（crane-rise で遮蔽物越しのリビールが見える配置）
+    const bush1 = new THREE.Mesh(
+      new THREE.DodecahedronGeometry(0.32, 0),
+      foliageMat
+    );
+    bush1.position.set(0.65, 0.22, 0.4);
+    stageGroup.add(bush1);
+
+    const bush2 = new THREE.Mesh(
+      new THREE.DodecahedronGeometry(0.28, 0),
+      propMat
+    );
+    bush2.position.set(-0.55, 0.2, 0.55);
+    stageGroup.add(bush2);
   } else if (stageType === 'street') {
-    const roadGeo = new THREE.PlaneGeometry(1.8, 10);
+    const roadGeo = new THREE.PlaneGeometry(1.9, 12);
     roadGeo.rotateX(-Math.PI / 2);
     const roadMat = new THREE.MeshBasicMaterial({
       color: 0x252830,
       transparent: true,
-      opacity: 0.7,
+      opacity: 0.72,
     });
     const road = new THREE.Mesh(roadGeo, roadMat);
-    road.position.set(0, 0.002, 0);
+    road.position.set(0, 0.002, -1.0);
     stageGroup.add(road);
 
-    for (const z of [-2.8, -1.2, 0.4, 2.0]) {
+    for (const z of [-3.2, -1.6, 0.0, 1.6]) {
       for (const side of [-1, 1]) {
         const pillar = new THREE.Mesh(
           new THREE.CylinderGeometry(0.06, 0.08, 2.3, 10),
           propMat
         );
-        pillar.position.set(side * 1.45, 1.15, z);
+        pillar.position.set(side * 1.5, 1.15, z);
         stageGroup.add(pillar);
 
         const canopy = new THREE.Mesh(
           new THREE.SphereGeometry(0.42, 10, 10),
-          lightPropMat
+          foliageMat
         );
-        canopy.position.set(side * 1.45, 2.35, z);
+        canopy.position.set(side * 1.5, 2.35, z);
         stageGroup.add(canopy);
       }
     }
+
+    // 奥の消失点（教会・アーチ風ランドマーク）
+    const chapelBase = new THREE.Mesh(
+      new THREE.BoxGeometry(2.1, 1.7, 1.4),
+      propMat
+    );
+    chapelBase.position.set(0, 0.85, -4.4);
+    stageGroup.add(chapelBase);
+
+    const chapelRoof = new THREE.Mesh(
+      new THREE.ConeGeometry(1.65, 1.35, 4),
+      lightPropMat
+    );
+    chapelRoof.rotation.y = Math.PI / 4;
+    chapelRoof.position.set(0, 2.35, -4.4);
+    stageGroup.add(chapelRoof);
+
+    const chapelWindow = new THREE.Mesh(
+      new THREE.BoxGeometry(0.42, 0.75, 0.06),
+      warmAccentMat
+    );
+    chapelWindow.position.set(0, 1.05, -3.68);
+    stageGroup.add(chapelWindow);
   } else if (stageType === 'table') {
-    mainActor.position.set(0, -0.25, -0.45);
+    if (mainActor) {
+      mainActor.position.set(0, -0.25, -0.45);
+    }
     const tableTop = new THREE.Mesh(
-      new THREE.BoxGeometry(1.2, 0.05, 0.75),
+      new THREE.BoxGeometry(1.25, 0.05, 0.78),
       lightPropMat
     );
     tableTop.position.set(0, 0.88, 0.15);
@@ -517,6 +763,20 @@ function populateStageProps(
     itemBox.position.set(0.14, 0.96, 0.15);
     itemBox.rotation.y = -0.35;
     stageGroup.add(itemBox);
+
+    // サイドの温かい窓光プレート
+    const windowGlow = new THREE.Mesh(
+      new THREE.PlaneGeometry(0.9, 1.1),
+      new THREE.MeshBasicMaterial({
+        color: 0xfde68a,
+        transparent: true,
+        opacity: 0.25,
+        side: THREE.DoubleSide,
+      })
+    );
+    windowGlow.position.set(-1.8, 1.4, -1.2);
+    windowGlow.rotation.y = 0.6;
+    stageGroup.add(windowGlow);
   }
 
   return { mainActor, mainHead };
@@ -525,7 +785,11 @@ function populateStageProps(
 export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
   shot,
   aspectRatio,
+  subject,
   externalProgress = null,
+  isExternalPlaying = false,
+  onUpdateCameraAdjust,
+  onSaveAsCustomTemplate,
   onClose,
 }) => {
   const overviewCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -537,14 +801,46 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
     shot.stageType || 'person'
   );
   const [isCompanionFullscreen, setIsCompanionFullscreen] = useState(false);
+  const [showAdjustPanel, setShowAdjustPanel] = useState(false);
+  const [showSaveForm, setShowSaveForm] = useState(false);
+  const [saveTitle, setSaveTitle] = useState('');
+  const [saveSourceNote, setSaveSourceNote] = useState('');
+  const [localAdjust, setLocalAdjust] = useState<CameraAdjustment | undefined>(
+    shot.cameraAdjust
+  );
   const [progress, setProgress] = useState(0);
   const [focalLabel, setFocalLabel] = useState('');
 
   const cameraWork = getCameraWorkById(shot.cameraWorkId);
+  const showPerson = isShotWithPerson(shot, subject);
+  const showSubActor =
+    showPerson &&
+    (shot.orientation === 'over-shoulder' ||
+      subject === '恋人・パートナー' ||
+      subject === '友達');
 
   useEffect(() => {
     setStageType(shot.stageType || 'person');
   }, [shot.id, shot.stageType]);
+
+  const cameraAdjustRef = useRef<CameraAdjustment | undefined>(shot.cameraAdjust);
+
+  useEffect(() => {
+    setLocalAdjust(shot.cameraAdjust);
+    cameraAdjustRef.current = shot.cameraAdjust;
+  }, [shot.id, shot.cameraAdjust]);
+
+  useEffect(() => {
+    setShowSaveForm(false);
+    setSaveTitle(shot.shortTitle);
+    setSaveSourceNote('');
+  }, [shot.id, shot.shortTitle]);
+
+  useEffect(() => {
+    if (isExternalPlaying) {
+      setIsPlaying(false);
+    }
+  }, [isExternalPlaying]);
 
   const orbitStateRef = useRef({
     theta: 0.62,
@@ -608,18 +904,27 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
     scene.add(rimLight);
 
     const stageGroup = new THREE.Group();
-    const { mainActor, mainHead } = populateStageProps(stageGroup, stageType);
+    const { mainActor, mainHead } = populateStageProps(stageGroup, stageType, {
+      showPerson,
+      showSubActor,
+    });
     scene.add(stageGroup);
 
     const overlayGroup = new THREE.Group();
     scene.add(overlayGroup);
 
-    const curvePoints: THREE.Vector3[] = [];
-    for (let i = 0; i <= 40; i++) {
-      const t = i / 40;
-      const pose = evaluateCameraWorkPose(shot, stageType, t);
-      curvePoints.push(pose.camPos);
-    }
+    const computeCurvePoints = (adj?: CameraAdjustment): THREE.Vector3[] => {
+      const pts: THREE.Vector3[] = [];
+      for (let i = 0; i <= 40; i++) {
+        const t = i / 40;
+        const pose = evaluateCameraWorkPose(shot, stageType, t, showPerson, adj);
+        pts.push(pose.camPos);
+      }
+      return pts;
+    };
+
+    const curvePoints = computeCurvePoints(cameraAdjustRef.current);
+    let lastAdjustKey = JSON.stringify(cameraAdjustRef.current || {});
     const pathGeo = new THREE.BufferGeometry().setFromPoints(curvePoints);
     const pathMat = new THREE.LineBasicMaterial({ color: 0xf59e0b, linewidth: 2 });
     overlayGroup.add(new THREE.Line(pathGeo, pathMat));
@@ -729,8 +1034,23 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
           (progressRef.current + (dt * speedRef.current) / loopDuration) % 1;
       }
 
+      const adjKey = JSON.stringify(cameraAdjustRef.current || {});
+      if (adjKey !== lastAdjustKey) {
+        lastAdjustKey = adjKey;
+        const updatedCurve = computeCurvePoints(cameraAdjustRef.current);
+        pathGeo.setFromPoints(updatedCurve);
+        startSphere.position.copy(updatedCurve[0]);
+        endSphere.position.copy(updatedCurve[updatedCurve.length - 1]);
+      }
+
       const p = progressRef.current;
-      const pose = evaluateCameraWorkPose(shot, stageType, p);
+      const pose = evaluateCameraWorkPose(
+        shot,
+        stageType,
+        p,
+        showPerson,
+        cameraAdjustRef.current
+      );
 
       uiSyncCounter++;
       if (uiSyncCounter % 3 === 0) {
@@ -739,8 +1059,10 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
       }
 
       // 被写体の振り返り・歩行位置の更新
-      mainHead.rotation.y = pose.actorHeadYaw;
-      if (stageType !== 'table') {
+      if (mainHead) {
+        mainHead.rotation.y = pose.actorHeadYaw;
+      }
+      if (mainActor && stageType !== 'table') {
         mainActor.position.z = pose.actorWalkZ;
       }
 
@@ -814,6 +1136,8 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
     shot.orientation,
     shot.angle,
     shot.durationSec,
+    shot.includesPerson,
+    subject,
     aspectRatio,
     stageType,
   ]);
@@ -850,13 +1174,61 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
     setProgress(0);
   };
 
+  const defaultFocalMm = getDefaultFocalMm(shot.focalLength || '35mm');
+  const activeDist = localAdjust?.distanceScale ?? 1.0;
+  const activeHeight = localAdjust?.heightOffset ?? 0;
+  const activeAzimuth = localAdjust?.azimuthOffsetDeg ?? 0;
+  const activeTilt = localAdjust?.tiltOffset ?? 0;
+  const activeFocalMm = localAdjust?.focalLengthMm ?? defaultFocalMm;
+  const activeRoll = localAdjust?.rollOffsetDeg ?? 0;
+
+  const hasCustomAdjust = Boolean(
+    localAdjust && Object.keys(localAdjust).length > 0
+  );
+
+  const updateAdjustField = <K extends keyof CameraAdjustment>(
+    key: K,
+    val: CameraAdjustment[K]
+  ) => {
+    const next: CameraAdjustment = {
+      ...(cameraAdjustRef.current || {}),
+      [key]: val,
+    };
+    if (next.focalLengthMm === defaultFocalMm) delete next.focalLengthMm;
+    if (next.distanceScale !== undefined && Math.abs(next.distanceScale - 1.0) < 0.005) {
+      delete next.distanceScale;
+    }
+    if (next.heightOffset !== undefined && Math.abs(next.heightOffset) < 0.005) {
+      delete next.heightOffset;
+    }
+    if (next.azimuthOffsetDeg !== undefined && Math.abs(next.azimuthOffsetDeg) < 1) {
+      delete next.azimuthOffsetDeg;
+    }
+    if (next.tiltOffset !== undefined && Math.abs(next.tiltOffset) < 0.005) {
+      delete next.tiltOffset;
+    }
+    if (next.rollOffsetDeg !== undefined && Math.abs(next.rollOffsetDeg) < 0.5) {
+      delete next.rollOffsetDeg;
+    }
+    const cleaned = Object.keys(next).length > 0 ? next : undefined;
+    cameraAdjustRef.current = cleaned;
+    setLocalAdjust(cleaned);
+    onUpdateCameraAdjust?.(shot.id, cleaned);
+  };
+
+  const handleResetAdjust = () => {
+    cameraAdjustRef.current = undefined;
+    setLocalAdjust(undefined);
+    onUpdateCameraAdjust?.(shot.id, undefined);
+  };
+
   const containerClass = isCompanionFullscreen
     ? 'fixed inset-0 z-50 bg-white dark:bg-[#121316] flex flex-col p-4 md:p-6 overflow-y-auto'
     : 'bg-white dark:bg-[#1b1d22] border border-zinc-200 dark:border-zinc-800 rounded-xl overflow-hidden shadow-sm';
 
   return (
     <div className={containerClass}>
-      {/* ミニマル・ヘッダー（カット名・ワーク名・拡大・閉じるのみ） */}
+      {/* ミニマル・ヘッダー（カット名・ワーク名・カメラ調整・拡大・閉じる） */}
       <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 border-b border-zinc-200 dark:border-zinc-800">
         <div className="flex items-center gap-2.5 min-w-0">
           <Camera className="w-4 h-4 text-amber-500 shrink-0" />
@@ -869,6 +1241,24 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
+          {onUpdateCameraAdjust && (
+            <button
+              type="button"
+              onClick={() => setShowAdjustPanel((v) => !v)}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium transition ${
+                showAdjustPanel
+                  ? 'bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900'
+                  : 'bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-200 dark:hover:bg-zinc-700'
+              }`}
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" />
+              カメラ調整
+              {hasCustomAdjust && (
+                <span className="w-1.5 h-1.5 rounded-full bg-amber-500" />
+              )}
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => setIsCompanionFullscreen((v) => !v)}
@@ -907,7 +1297,9 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
         <div className="lg:col-span-7 relative rounded-lg overflow-hidden bg-[#16181d] border border-zinc-800 flex flex-col">
           <div className="absolute top-2.5 left-2.5 z-10 pointer-events-none">
             <span className="px-2 py-0.5 rounded text-[11px] font-medium bg-black/55 backdrop-blur-sm text-zinc-200 border border-white/10">
-              俯瞰ステージ（青矢印＝正面）
+              {showPerson
+                ? '俯瞰ステージ（青矢印＝正面）'
+                : '俯瞰ステージ（風景・人物なし）'}
             </span>
           </div>
 
@@ -947,22 +1339,222 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
         </div>
       </div>
 
+      {/* 折りたたみ式：カメラ位置・画角のスライダー微調整パネル */}
+      {showAdjustPanel && onUpdateCameraAdjust && (
+        <div className="px-4 py-3 border-t border-zinc-200 dark:border-zinc-800 bg-zinc-50/80 dark:bg-[#16181d] space-y-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-x-5 gap-y-2.5 text-xs">
+            <label className="space-y-1">
+              <div className="flex items-center justify-between text-zinc-600 dark:text-zinc-300">
+                <span>距離</span>
+                <span className="font-mono text-[11px] text-zinc-900 dark:text-zinc-100">
+                  {activeDist.toFixed(2)}x
+                </span>
+              </div>
+              <input
+                type="range"
+                min={0.5}
+                max={1.8}
+                step={0.05}
+                value={activeDist}
+                onChange={(e) =>
+                  updateAdjustField('distanceScale', Number(e.target.value))
+                }
+                className="w-full accent-amber-500 h-1.5"
+              />
+            </label>
+
+            <label className="space-y-1">
+              <div className="flex items-center justify-between text-zinc-600 dark:text-zinc-300">
+                <span>高さ</span>
+                <span className="font-mono text-[11px] text-zinc-900 dark:text-zinc-100">
+                  {activeHeight >= 0 ? `+${activeHeight.toFixed(2)}` : activeHeight.toFixed(2)}m
+                </span>
+              </div>
+              <input
+                type="range"
+                min={-0.9}
+                max={1.5}
+                step={0.05}
+                value={activeHeight}
+                onChange={(e) =>
+                  updateAdjustField('heightOffset', Number(e.target.value))
+                }
+                className="w-full accent-amber-500 h-1.5"
+              />
+            </label>
+
+            <label className="space-y-1">
+              <div className="flex items-center justify-between text-zinc-600 dark:text-zinc-300">
+                <span>回り込み角度</span>
+                <span className="font-mono text-[11px] text-zinc-900 dark:text-zinc-100">
+                  {activeAzimuth >= 0 ? `+${activeAzimuth}` : activeAzimuth}°
+                </span>
+              </div>
+              <input
+                type="range"
+                min={-180}
+                max={180}
+                step={5}
+                value={activeAzimuth}
+                onChange={(e) =>
+                  updateAdjustField('azimuthOffsetDeg', Number(e.target.value))
+                }
+                className="w-full accent-amber-500 h-1.5"
+              />
+            </label>
+
+            <label className="space-y-1">
+              <div className="flex items-center justify-between text-zinc-600 dark:text-zinc-300">
+                <span>上下の向き</span>
+                <span className="font-mono text-[11px] text-zinc-900 dark:text-zinc-100">
+                  {activeTilt >= 0 ? `+${activeTilt.toFixed(2)}` : activeTilt.toFixed(2)}m
+                </span>
+              </div>
+              <input
+                type="range"
+                min={-1.2}
+                max={1.5}
+                step={0.05}
+                value={activeTilt}
+                onChange={(e) =>
+                  updateAdjustField('tiltOffset', Number(e.target.value))
+                }
+                className="w-full accent-amber-500 h-1.5"
+              />
+            </label>
+
+            <label className="space-y-1">
+              <div className="flex items-center justify-between text-zinc-600 dark:text-zinc-300">
+                <span>画角（焦点距離）</span>
+                <span className="font-mono text-[11px] text-zinc-900 dark:text-zinc-100">
+                  {activeFocalMm}mm
+                </span>
+              </div>
+              <input
+                type="range"
+                min={14}
+                max={105}
+                step={1}
+                value={activeFocalMm}
+                onChange={(e) =>
+                  updateAdjustField('focalLengthMm', Number(e.target.value))
+                }
+                className="w-full accent-amber-500 h-1.5"
+              />
+            </label>
+
+            <label className="space-y-1">
+              <div className="flex items-center justify-between text-zinc-600 dark:text-zinc-300">
+                <span>傾き（ダッチ）</span>
+                <span className="font-mono text-[11px] text-zinc-900 dark:text-zinc-100">
+                  {activeRoll >= 0 ? `+${activeRoll}` : activeRoll}°
+                </span>
+              </div>
+              <input
+                type="range"
+                min={-25}
+                max={25}
+                step={1}
+                value={activeRoll}
+                onChange={(e) =>
+                  updateAdjustField('rollOffsetDeg', Number(e.target.value))
+                }
+                className="w-full accent-amber-500 h-1.5"
+              />
+            </label>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+            <button
+              type="button"
+              onClick={handleResetAdjust}
+              disabled={!hasCustomAdjust}
+              className="px-2.5 py-1 rounded-lg text-xs border border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40 transition"
+            >
+              初期値に戻す
+            </button>
+
+            {onSaveAsCustomTemplate && !showSaveForm && (
+              <button
+                type="button"
+                onClick={() => setShowSaveForm(true)}
+                className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-medium bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 hover:opacity-90 transition"
+              >
+                <BookmarkPlus className="w-3.5 h-3.5" />
+                マイ構図として保存
+              </button>
+            )}
+          </div>
+
+          {onSaveAsCustomTemplate && showSaveForm && (
+            <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-zinc-200 dark:border-zinc-800">
+              <input
+                type="text"
+                value={saveTitle}
+                onChange={(e) => setSaveTitle(e.target.value)}
+                placeholder="マイ構図の名前（例: 教会ローアングル斜め）"
+                className="flex-1 min-w-[180px] px-2.5 py-1.5 rounded-lg text-xs bg-white dark:bg-[#121317] border border-zinc-200 dark:border-zinc-700 text-zinc-900 dark:text-zinc-100"
+              />
+              <input
+                type="text"
+                value={saveSourceNote}
+                onChange={(e) => setSaveSourceNote(e.target.value)}
+                placeholder="メモ / 参考MV名（任意）"
+                className="w-44 px-2.5 py-1.5 rounded-lg text-xs bg-white dark:bg-[#121317] border border-zinc-200 dark:border-zinc-700 text-zinc-900 dark:text-zinc-100"
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  onSaveAsCustomTemplate(
+                    { ...shot, cameraAdjust: cameraAdjustRef.current },
+                    saveTitle.trim() || shot.shortTitle,
+                    saveSourceNote.trim()
+                  );
+                  setShowSaveForm(false);
+                }}
+                className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-amber-500 text-zinc-950 hover:bg-amber-400 transition"
+              >
+                保存
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowSaveForm(false)}
+                className="px-2 py-1.5 rounded-lg text-xs text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200"
+              >
+                キャンセル
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* 下部コントロール（再生コントロール + 撮り方カンペ1行） */}
       <div className="px-4 py-2.5 border-t border-zinc-200 dark:border-zinc-800 flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2">
           <button
             type="button"
+            disabled={isExternalPlaying}
             onClick={() => setIsPlaying((p) => !p)}
-            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 hover:opacity-90 transition"
+            title={
+              isExternalPlaying
+                ? 'タイムライン再生中は操作できません'
+                : 'このクリップ内を再生 / 一時停止'
+            }
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 hover:opacity-90 disabled:opacity-40 disabled:cursor-not-allowed transition"
           >
-            {isPlaying ? <Pause className="w-3 h-3" /> : <Play className="w-3 h-3" />}
-            {isPlaying ? '一時停止' : 'ループ'}
+            {!isExternalPlaying && isPlaying ? (
+              <Pause className="w-3 h-3" />
+            ) : (
+              <Play className="w-3 h-3" />
+            )}
+            {!isExternalPlaying && isPlaying ? '一時停止' : 'クリップ再生'}
           </button>
 
           <button
             type="button"
+            disabled={isExternalPlaying}
             onClick={() => setSpeedMultiplier((s) => (s === 1 ? 0.5 : 1))}
-            className="px-2 py-1 rounded-lg text-xs bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-700"
+            className="px-2 py-1 rounded-lg text-xs bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-700 disabled:opacity-40 disabled:cursor-not-allowed transition"
           >
             {speedMultiplier === 1 ? '1.0x' : '0.5x'}
           </button>

@@ -1,4 +1,5 @@
 import {
+  CameraAdjustment,
   CameraAngleType,
   FocalLengthOption,
   MotionIntensity,
@@ -52,6 +53,7 @@ export interface WebMcpHandlers {
       orientation: SubjectOrientation;
       angle: CameraAngleType;
       cameraWorkId: string;
+      cameraAdjust: CameraAdjustment;
       done: boolean;
     }>
   ) => { ok: boolean; message: string };
@@ -186,6 +188,9 @@ export function registerOtoConteWebMcpTools(
             type: 'string',
             enum: [
               'landscape-only',
+              'architecture-space',
+              'nature-detail',
+              'foreground-reveal',
               'from-behind',
               'side-profile',
               'look-back',
@@ -221,7 +226,25 @@ export function registerOtoConteWebMcpTools(
               'tilt-down',
               'crane-rise',
               'arc-circle',
+              'truck-slide',
+              'dolly-tilt-up',
+              'zoom-in',
+              'zoom-out',
+              'pedestal-down',
+              'whip-pan',
             ],
+          },
+          cameraAdjust: {
+            type: 'object',
+            description: '3Dカメラ位置・画角の微調整パラメータ',
+            properties: {
+              distanceScale: { type: 'number', description: '距離倍率 (0.5〜1.8)' },
+              heightOffset: { type: 'number', description: 'カメラ高さ補正 (m, -0.9〜1.5)' },
+              azimuthOffsetDeg: { type: 'number', description: '回り込み角度 (度, -180〜180)' },
+              tiltOffset: { type: 'number', description: '上下の向き補正 (m, -1.2〜1.5)' },
+              focalLengthMm: { type: 'number', description: '焦点距離 (mm, 14〜105)' },
+              rollOffsetDeg: { type: 'number', description: '傾き/ダッチ補正 (度, -25〜25)' },
+            },
           },
           done: { type: 'boolean', description: '撮影済みチェック状態' },
         },
@@ -242,6 +265,7 @@ export function registerOtoConteWebMcpTools(
           'orientation',
           'angle',
           'cameraWorkId',
+          'cameraAdjust',
           'done',
         ]) {
           if (args[key] !== undefined) patch[key] = args[key];

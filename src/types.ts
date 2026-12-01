@@ -12,6 +12,9 @@ export type SpotWeight = 'main' | 'bridge' | 'skip';
 
 export type SubjectOrientation =
   | 'landscape-only'
+  | 'architecture-space'
+  | 'nature-detail'
+  | 'foreground-reveal'
   | 'from-behind'
   | 'side-profile'
   | 'look-back'
@@ -42,6 +45,15 @@ export interface CameraWork {
   caution?: string;
 }
 
+export interface CameraAdjustment {
+  distanceScale?: number;
+  heightOffset?: number;
+  azimuthOffsetDeg?: number;
+  tiltOffset?: number;
+  focalLengthMm?: number;
+  rollOffsetDeg?: number;
+}
+
 export interface ShotTemplate {
   id: string;
   role: SectionRole;
@@ -61,6 +73,10 @@ export interface ShotTemplate {
   lightingNote: string;
   transitionNote: string;
   stageType: StageSceneType;
+  includesPerson?: boolean;
+  defaultCameraAdjust?: CameraAdjustment;
+  sourceNote?: string;
+  isCustom?: boolean;
 }
 
 export interface SpotPlanItem {
@@ -98,6 +114,8 @@ export interface PlannedShot {
   lightingNote: string;
   transitionNote: string;
   stageType: StageSceneType;
+  includesPerson?: boolean;
+  cameraAdjust?: CameraAdjustment;
   spotName?: string;
   spotTime?: string;
   energyLevel?: 'low' | 'mid' | 'high';
