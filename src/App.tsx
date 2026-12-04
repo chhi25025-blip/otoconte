@@ -1713,32 +1713,32 @@ export function App() {
   return (
     <div className="min-h-screen bg-[#f7f8fa] dark:bg-[#141518] text-zinc-900 dark:text-zinc-100 flex flex-col">
       {/* ミニマル・すりガラスヘッダー */}
-      <header className="sticky top-0 z-30 bg-white/80 dark:bg-[#16171a]/80 backdrop-blur-md border-b border-zinc-200 dark:border-zinc-800 px-4 py-2.5">
-        <div className="max-w-5xl mx-auto flex items-center justify-between gap-3">
+      <header className="sticky top-0 z-30 bg-white/80 dark:bg-[#16171a]/80 backdrop-blur-md border-b border-zinc-200 dark:border-zinc-800 px-3 sm:px-4 py-2.5">
+        <div className="max-w-5xl mx-auto flex items-center justify-between gap-2 sm:gap-3">
           <button
             type="button"
             onClick={() => {
               setIsTimelinePlaying(false);
               setScreen('home');
             }}
-            className="flex items-center gap-2.5 group"
+            className="flex items-center gap-2 group shrink-0"
           >
-            <div className="w-7 h-7 rounded-lg bg-zinc-900 dark:bg-zinc-100 flex items-center justify-center text-white dark:text-zinc-900">
+            <div className="w-7 h-7 rounded-lg bg-zinc-900 dark:bg-zinc-100 flex items-center justify-center text-white dark:text-zinc-900 shrink-0">
               <Film className="w-4 h-4" />
             </div>
-            <span className="font-bold text-sm sm:text-base tracking-tight text-zinc-900 dark:text-white">
+            <span className="font-bold text-sm sm:text-base tracking-tight text-zinc-900 dark:text-white whitespace-nowrap">
               オトコンテ
             </span>
           </button>
 
-          <div className="flex items-center gap-1.5 text-xs">
+          <div className="flex items-center gap-1 sm:gap-1.5 text-xs shrink-0">
             <button
               type="button"
               onClick={() => {
                 setIsTimelinePlaying(false);
                 setScreen('home');
               }}
-              className={`px-2.5 py-1 rounded-lg transition ${
+              className={`px-2 sm:px-2.5 py-1 rounded-lg transition whitespace-nowrap ${
                 screen === 'home'
                   ? 'bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 font-medium'
                   : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-white'
@@ -1753,7 +1753,7 @@ export function App() {
                 setIsTimelinePlaying(false);
                 setScreen('create');
               }}
-              className={`px-2.5 py-1 rounded-lg transition ${
+              className={`px-2 sm:px-2.5 py-1 rounded-lg transition whitespace-nowrap ${
                 screen === 'create'
                   ? 'bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 font-medium'
                   : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-white'
@@ -1766,7 +1766,7 @@ export function App() {
               <button
                 type="button"
                 onClick={() => setScreen('board')}
-                className={`px-2.5 py-1 rounded-lg transition ${
+                className={`px-2 sm:px-2.5 py-1 rounded-lg transition whitespace-nowrap ${
                   screen === 'board'
                     ? 'bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 font-medium'
                     : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-white'
@@ -1832,7 +1832,7 @@ export function App() {
             <button
               type="button"
               onClick={() => setShowWebMcpModal(true)}
-              className="ml-1 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-50 dark:hover:bg-zinc-700 transition"
+              className="ml-1 hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-50 dark:hover:bg-zinc-700 transition"
               title="WebMCP ブラウザAI連携ステータスと使い方"
             >
               <span

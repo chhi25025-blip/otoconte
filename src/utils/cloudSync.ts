@@ -208,7 +208,13 @@ function getFirebaseServices(): FirebaseServices | null {
   const config = readFirebaseConfigFromEnv();
   if (!config) return null;
 
-  const app = getApps().length > 0 ? getApp() : initializeApp(config);
+  const effectiveConfig: FirebaseWebConfig =
+    typeof window !== 'undefined' &&
+    window.location.hostname === 'otoconte.vercel.app'
+      ? { ...config, authDomain: 'otoconte.vercel.app' }
+      : config;
+
+  const app = getApps().length > 0 ? getApp() : initializeApp(effectiveConfig);
   const auth = getAuth(app);
   const db = getFirestore(app);
   cachedServices = { app, auth, db };
