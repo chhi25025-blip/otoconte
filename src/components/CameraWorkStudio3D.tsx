@@ -1074,11 +1074,11 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
 
       const oWidth = overviewCanvas.clientWidth || 480;
       const oHeight = overviewCanvas.clientHeight || 260;
-      engine.renderer.setSize(oWidth, oHeight, false);
 
       if (engine.finderCtx) {
         const ctx = engine.finderCtx;
         engine.overlayGroup.visible = false;
+        engine.renderer.setSize(fWidth, fHeight, false);
         engine.renderer.render(engine.scene, engine.shotCamera);
 
         ctx.clearRect(0, 0, fWidth, fHeight);
@@ -1144,6 +1144,7 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
         }
       }
 
+      engine.renderer.setSize(oWidth, oHeight, false);
       engine.overlayGroup.visible = true;
       const orb = orbitStateRef.current;
       engine.overviewCamera.aspect = oWidth / Math.max(1, oHeight);
@@ -1585,8 +1586,12 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
             <div
               className={
                 aspectRatio === '16:9'
-                  ? 'w-full aspect-video max-h-[195px] relative rounded overflow-hidden border border-amber-500/50'
-                  : 'h-[195px] aspect-[9/16] relative rounded overflow-hidden border border-amber-500/50'
+                  ? `${
+                      isCompanionFullscreen ? 'max-w-[560px]' : 'max-w-[346px]'
+                    } w-full aspect-video mx-auto relative rounded overflow-hidden border border-amber-500/50`
+                  : `${
+                      isCompanionFullscreen ? 'h-[320px]' : 'h-[195px]'
+                    } aspect-[9/16] mx-auto relative rounded overflow-hidden border border-amber-500/50`
               }
             >
               <canvas ref={finderCanvasRef} className="w-full h-full block" />
