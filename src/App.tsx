@@ -9,11 +9,15 @@ import {
   Check,
   CheckCircle2,
   ClipboardCheck,
+  Cloud,
+  CloudOff,
   Compass,
   Copy,
   Film,
   FolderPlus,
   Link2,
+  LogIn,
+  LogOut,
   MapPin,
   Moon,
   MoreHorizontal,
@@ -33,22 +37,31 @@ import {
   X,
 } from 'lucide-react';
 import { AudioRangeTrimmer } from './components/AudioRangeTrimmer';
-import { CameraWorkStudio3D } from './components/CameraWorkStudio3D';
+import {
+  CameraWorkStudio3D,
+  evaluateCameraWorkPose,
+} from './components/CameraWorkStudio3D';
 import {
   ANGLE_LABELS,
   CAMERA_WORKS,
   EMOTION_KEYWORDS,
   FOCAL_LENGTH_OPTIONS,
+  LENS_PRESETS,
   LOCATION_TAGS,
   ORIENTATION_LABELS,
   SUBJECT_OPTIONS,
+  formatEffectiveShotFocal,
   formatFocalLengthBadge,
   getCameraWorkById,
   getDefaultFocalForShotSize,
+  getDefaultFocalMm,
+  hasZoomCapability,
+  isFocalMmCoveredByLenses,
 } from './data/knowledgeBase';
 import {
   AspectRatio,
   CameraAdjustment,
+  CameraLensSpec,
   EmotionCurveType,
   FocalLengthOption,
   MotionIntensity,
@@ -62,6 +75,7 @@ import {
   ShotTemplate,
   SpotPlanItem,
   SpotWeight,
+  TimeOfDay,
   ToneType,
 } from './types';
 import {
@@ -73,6 +87,36 @@ import {
   parseMvShotPatternsFromText,
   sanitizeCameraAdjust,
 } from './utils/customTemplates';
+import {
+  deleteProjectAudioBlob,
+  loadProjectAudioBlob,
+  saveProjectAudioBlob,
+} from './utils/audioStorage';
+import {
+  deleteProjectStoryboards,
+  loadProjectStoryboards,
+  saveProjectStoryboards,
+} from './utils/storyboardStorage';
+import {
+  CloudSyncStatus,
+  CloudUser,
+  ENV_LOCAL_TEMPLATE,
+  FIRESTORE_RULES_SNIPPET,
+  deleteCloudProject,
+  fetchCloudProjects,
+  fetchCloudStoryboards,
+  isFirebaseConfigured,
+  mergeProjects,
+  signInWithGoogle,
+  signOutCloud,
+  subscribeCloudAuth,
+  uploadCloudStoryboards,
+  upsertCloudProject,
+} from './utils/cloudSync';
+import {
+  TIME_OF_DAY_OPTIONS,
+  bakeProjectStoryboards,
+} from './utils/studio3dScene';
 import {
   extractWaveformFromFile,
   generateSyntheticWaveform,
@@ -256,6 +300,10 @@ export function App() {
   const [formLocations, setFormLocations] = useState<string[]>(['海']);
   const [formSubject, setFormSubject] = useState<string>('恋人・パートナー');
   const [formPersonCount, setFormPersonCount] = useState<PersonCountMode>(2);
+  const [formCameraLenses, setFormCameraLenses] = useState<CameraLensSpec[]>([]);
+  const [formTimeOfDay, setFormTimeOfDay] = useState<TimeOfDay>('day');
+  const [lensMinInput, setLensMinInput] = useState<string>('24');
+  const [lensMaxInput, setLensMaxInput] = useState<string>('70');
   const [formSongTitle, setFormSongTitle] = useState<string>('');
   const [formDurationSec, setFormDurationSec] = useState<number>(30);
   const [formTrimStartSec, setFormTrimStartSec] = useState<number>(0);
@@ -292,14 +340,190 @@ export function App() {
   const [formPendingAudioUrl, setFormPendingAudioUrl] = useState<string | null>(
     null
   );
+  const formPendingAudioFileRef = useRef<File | null>(null);
   const [audioLoading, setAudioLoading] = useState<boolean>(false);
+  const [bakedStoryboards, setBakedStoryboards] = useState<
+    Record<string, [string, string, string]>
+  >({});
+  const [isBakingStoryboards, setIsBakingStoryboards] =
+    useState<boolean>(false);
+
+  // ========= クラウド同期 (Googleログイン / Firestore) =========
+  const firebaseReady = useMemo(() => isFirebaseConfigured(), []);
+  const [cloudUser, setCloudUser] = useState<CloudUser | null>(null);
+  const [cloudSyncStatus, setCloudSyncStatus] =
+    useState<CloudSyncStatus>('idle');
+  const [cloudSyncError, setCloudSyncError] = useState<string | null>(null);
+  const [lastCloudSyncAt, setLastCloudSyncAt] = useState<string | null>(null);
+  const [showCloudModal, setShowCloudModal] = useState<boolean>(false);
+
+  const hasCompletedInitialSyncRef = useRef<string | null>(null);
+  const lastCloudSyncedStampRef = useRef<Record<string, string>>({});
+  const projectsRef = useRef<Project[]>(projects);
+  projectsRef.current = projects;
 
   const activeProject = useMemo(
     () => projects.find((p) => p.id === activeProjectId) || null,
     [projects, activeProjectId]
   );
 
-  // アクティブプロジェクト切替時に保留中トリム状態を同期
+  const formatSyncTimeHHMM = () => {
+    const now = new Date();
+    return `${String(now.getHours()).padStart(2, '0')}:${String(
+      now.getMinutes()
+    ).padStart(2, '0')}`;
+  };
+
+  const syncProjectsWithCloud = async (
+    uid: string,
+    options?: { silent?: boolean; syncActiveStoryboard?: boolean }
+  ) => {
+    setCloudSyncStatus('syncing');
+    setCloudSyncError(null);
+    try {
+      const remoteProjects = await fetchCloudProjects(uid);
+      const { merged, toPush } = mergeProjects(
+        projectsRef.current,
+        remoteProjects
+      );
+
+      for (const proj of merged) {
+        lastCloudSyncedStampRef.current[proj.id] =
+          proj.updatedAt || proj.createdAt;
+      }
+
+      setProjects(merged);
+      setActiveProjectId((prevId) => {
+        if (prevId && merged.some((p) => p.id === prevId)) return prevId;
+        return merged[0]?.id || null;
+      });
+
+      for (const proj of toPush) {
+        await upsertCloudProject(uid, proj);
+      }
+
+      if (options?.syncActiveStoryboard && activeProjectId) {
+        const remoteSb = await fetchCloudStoryboards(uid, activeProjectId);
+        if (remoteSb) {
+          setBakedStoryboards(remoteSb);
+          await saveProjectStoryboards(activeProjectId, remoteSb);
+        } else {
+          const localSb = await loadProjectStoryboards(activeProjectId);
+          if (localSb) {
+            await uploadCloudStoryboards(uid, activeProjectId, localSb);
+          }
+        }
+      }
+
+      hasCompletedInitialSyncRef.current = uid;
+      setCloudSyncStatus('synced');
+      setLastCloudSyncAt(formatSyncTimeHHMM());
+      if (!options?.silent) {
+        triggerNotice('クラウド同期が完了しました');
+      }
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'クラウド同期中にエラーが発生しました';
+      setCloudSyncStatus('error');
+      setCloudSyncError(msg);
+      if (!options?.silent) {
+        triggerNotice('クラウド同期に失敗しました');
+      }
+    }
+  };
+
+  useEffect(() => {
+    const unsubscribe = subscribeCloudAuth((user) => {
+      setCloudUser(user);
+      if (!user) {
+        hasCompletedInitialSyncRef.current = null;
+        lastCloudSyncedStampRef.current = {};
+        setCloudSyncStatus('idle');
+        setCloudSyncError(null);
+      }
+    });
+    return unsubscribe;
+  }, []);
+
+  useEffect(() => {
+    if (!cloudUser) return;
+    if (hasCompletedInitialSyncRef.current === cloudUser.uid) return;
+    void syncProjectsWithCloud(cloudUser.uid, { silent: true });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cloudUser]);
+
+  // プラン編集後のデバウンス自動アップロード
+  useEffect(() => {
+    if (!cloudUser) return;
+    if (hasCompletedInitialSyncRef.current !== cloudUser.uid) return;
+
+    const dirtyProjects = projects.filter((p) => {
+      const stamp = p.updatedAt || p.createdAt;
+      return lastCloudSyncedStampRef.current[p.id] !== stamp;
+    });
+    if (dirtyProjects.length === 0) return;
+
+    const uid = cloudUser.uid;
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        setCloudSyncStatus('syncing');
+        try {
+          for (const proj of dirtyProjects) {
+            await upsertCloudProject(uid, proj);
+            lastCloudSyncedStampRef.current[proj.id] =
+              proj.updatedAt || proj.createdAt;
+          }
+          setCloudSyncStatus('synced');
+          setCloudSyncError(null);
+          setLastCloudSyncAt(formatSyncTimeHHMM());
+        } catch (err) {
+          setCloudSyncStatus('error');
+          setCloudSyncError(
+            err instanceof Error
+              ? err.message
+              : 'クラウドへの保存に失敗しました'
+          );
+        }
+      })();
+    }, 1200);
+
+    return () => window.clearTimeout(timer);
+  }, [projects, cloudUser]);
+
+  const handleGoogleSignIn = async () => {
+    if (!firebaseReady) {
+      setShowCloudModal(true);
+      return;
+    }
+    setCloudSyncError(null);
+    try {
+      const user = await signInWithGoogle();
+      if (user) {
+        triggerNotice(
+          `${user.displayName || user.email || 'Google'} でログインしました`
+        );
+      }
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Googleログインに失敗しました';
+      setCloudSyncError(msg);
+      setShowCloudModal(true);
+    }
+  };
+
+  const handleGoogleSignOut = async () => {
+    try {
+      await signOutCloud();
+      setShowCloudModal(false);
+      triggerNotice('ログアウトしました（ローカルデータは端末に残ります）');
+    } catch {
+      triggerNotice('ログアウトに失敗しました');
+    }
+  };
+
+  // アクティブプロジェクト切替時に保留中トリム状態・保存済み3コマ絵コンテを同期
   useEffect(() => {
     if (activeProject) {
       setPendingTrimStartSec(activeProject.audioTrimStartSec ?? 0);
@@ -311,7 +535,80 @@ export function App() {
       setHasPendingRangeChange(false);
       hasManualPendingClimaxRef.current = false;
     }
-  }, [activeProjectId]);
+    if (!activeProjectId) {
+      setBakedStoryboards({});
+      return;
+    }
+    let cancelled = false;
+    setBakedStoryboards({});
+    void (async () => {
+      const localFrames = await loadProjectStoryboards(activeProjectId);
+      if (!cancelled && localFrames) {
+        setBakedStoryboards(localFrames);
+      }
+      if (!cloudUser) return;
+      try {
+        const remoteFrames = await fetchCloudStoryboards(
+          cloudUser.uid,
+          activeProjectId
+        );
+        if (cancelled) return;
+        if (remoteFrames) {
+          setBakedStoryboards(remoteFrames);
+          await saveProjectStoryboards(activeProjectId, remoteFrames);
+        } else if (localFrames) {
+          await uploadCloudStoryboards(
+            cloudUser.uid,
+            activeProjectId,
+            localFrames
+          );
+        }
+      } catch {
+        // クラウド絵コンテ取得失敗時はローカルIndexedDBをそのまま使用
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeProjectId, cloudUser]);
+
+  const handleBakeStoryboards = async () => {
+    if (!activeProject || isBakingStoryboards) return;
+    setIsBakingStoryboards(true);
+    try {
+      const frames = await bakeProjectStoryboards(activeProject.shots, {
+        aspectRatio: activeProject.aspectRatio,
+        subject: activeProject.subject,
+        projectPersonCount: activeProject.personCount,
+        locationTags: activeProject.locationTags,
+        timeOfDay: activeProject.timeOfDay,
+        theme,
+        evaluatePose: evaluateCameraWorkPose,
+      });
+      setBakedStoryboards(frames);
+      await saveProjectStoryboards(activeProject.id, frames);
+      if (cloudUser) {
+        try {
+          await uploadCloudStoryboards(
+            cloudUser.uid,
+            activeProject.id,
+            frames
+          );
+          triggerNotice('現場用の3コマ絵コンテを書き出し、クラウドにも同期しました');
+        } catch {
+          triggerNotice(
+            '3コマ絵コンテを端末に保存しました（クラウド同期に失敗しました）'
+          );
+        }
+      } else {
+        triggerNotice('現場用の3コマ絵コンテを書き出しました（軽量表示）');
+      }
+    } catch {
+      triggerNotice('3コマ絵コンテの生成に失敗しました');
+    } finally {
+      setIsBakingStoryboards(false);
+    }
+  };
 
   const shotTimings = useMemo(() => {
     if (!activeProject) return [];
@@ -378,6 +675,26 @@ export function App() {
   const activeAudioUrl = activeProject
     ? audioUrlMap[activeProject.id]
     : undefined;
+
+  // IndexedDB から保存済み音源 Blob を自動復元（HMR・リロード・再起動対策）
+  useEffect(() => {
+    if (!activeProjectId || audioUrlMap[activeProjectId]) return;
+    let cancelled = false;
+    void loadProjectAudioBlob(activeProjectId).then((blob) => {
+      if (cancelled || !blob) return;
+      const objectUrl = URL.createObjectURL(blob);
+      setAudioUrlMap((prev) => {
+        if (prev[activeProjectId]) {
+          URL.revokeObjectURL(objectUrl);
+          return prev;
+        }
+        return { ...prev, [activeProjectId]: objectUrl };
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeProjectId, audioUrlMap]);
 
   useEffect(() => {
     if (!isTimelinePlaying || !activeProject) return;
@@ -514,8 +831,11 @@ export function App() {
 
   const updateActiveProject = (updater: (proj: Project) => Project) => {
     if (!activeProjectId) return;
+    const nowIso = new Date().toISOString();
     setProjects((prev) =>
-      prev.map((p) => (p.id === activeProjectId ? updater(p) : p))
+      prev.map((p) =>
+        p.id === activeProjectId ? { ...updater(p), updatedAt: nowIso } : p
+      )
     );
   };
 
@@ -780,6 +1100,7 @@ export function App() {
       setFormBpm(result.estimatedBpm);
       setFormWaveformPeaks(result.peaks);
       setFormPendingAudioUrl(result.objectUrl);
+      formPendingAudioFileRef.current = file;
       triggerNotice('音源を読み込みました。黄色い枠を動かして試聴できます');
     } catch {
       triggerNotice('音声トラックの解析に失敗しました。');
@@ -837,6 +1158,9 @@ export function App() {
         formSubject === '風景のみ' || formSubject === 'モノ・商品'
           ? undefined
           : formPersonCount,
+      cameraLenses:
+        formCameraLenses.length > 0 ? formCameraLenses : undefined,
+      timeOfDay: formTimeOfDay,
       songTitle: formSongTitle.trim() || undefined,
       durationSec: safeDuration,
       audioTrimStartSec: formTrimStartSec,
@@ -857,6 +1181,7 @@ export function App() {
 
     const generated = generateAllPatterns(input);
     const newId = `proj-${Date.now()}`;
+    const nowIso = new Date().toISOString();
 
     const newProject: Project = {
       id: newId,
@@ -868,11 +1193,16 @@ export function App() {
         C: generated.C.shots,
       },
       shots: generated.A.shots,
-      createdAt: new Date().toISOString(),
+      createdAt: nowIso,
+      updatedAt: nowIso,
     };
 
     if (formPendingAudioUrl) {
       setAudioUrlMap((prev) => ({ ...prev, [newId]: formPendingAudioUrl }));
+    }
+    if (formPendingAudioFileRef.current) {
+      void saveProjectAudioBlob(newId, formPendingAudioFileRef.current);
+      formPendingAudioFileRef.current = null;
     }
 
     setProjects((prev) => [newProject, ...prev]);
@@ -904,7 +1234,8 @@ export function App() {
       const updatedShots = applyMotionIntensityToShots(
         proj.shots,
         intensity,
-        proj.subject
+        proj.subject,
+        proj.cameraLenses
       );
       return {
         ...proj,
@@ -927,10 +1258,17 @@ export function App() {
     setAudioLoading(true);
     try {
       const res = await extractWaveformFromFile(file, activeProject.durationSec);
-      setAudioUrlMap((prev) => ({
-        ...prev,
-        [activeProject.id]: res.objectUrl,
-      }));
+      setAudioUrlMap((prev) => {
+        const oldUrl = prev[activeProject.id];
+        if (oldUrl && oldUrl.startsWith('blob:') && oldUrl !== res.objectUrl) {
+          URL.revokeObjectURL(oldUrl);
+        }
+        return {
+          ...prev,
+          [activeProject.id]: res.objectUrl,
+        };
+      });
+      void saveProjectAudioBlob(activeProject.id, file);
       const regenerated = regenerateProjectFromAudio(activeProject, res);
       updateActiveProject(() => regenerated);
       setPendingTrimStartSec(regenerated.audioTrimStartSec ?? 0);
@@ -1118,11 +1456,21 @@ export function App() {
     newFocal: FocalLengthOption
   ) => {
     updateActiveProject((proj) => {
-      const nextShots = proj.shots.map((s) =>
-        s.id === shotId
-          ? { ...s, shotSize: newSize, focalLength: newFocal }
-          : s
-      );
+      const nextShots = proj.shots.map((s) => {
+        if (s.id !== shotId) return s;
+        let nextAdjust = s.cameraAdjust;
+        if (nextAdjust && nextAdjust.focalLengthMm !== undefined) {
+          const rest = { ...nextAdjust };
+          delete rest.focalLengthMm;
+          nextAdjust = Object.keys(rest).length > 0 ? rest : undefined;
+        }
+        return {
+          ...s,
+          shotSize: newSize,
+          focalLength: newFocal,
+          cameraAdjust: nextAdjust,
+        };
+      });
       return {
         ...proj,
         shots: nextShots,
@@ -1345,8 +1693,12 @@ export function App() {
       const start = accSec.toFixed(1);
       accSec += s.durationSec;
       const end = accSec.toFixed(1);
+      const focalDisplay =
+        typeof s.cameraAdjust?.focalLengthMm === 'number'
+          ? formatEffectiveShotFocal(s)
+          : formatFocalLengthBadge(s.focalLength);
       lines.push(
-        `[${s.done ? '✓' : ' '}] #${idx + 1} (${start}-${end}s) ${s.shotSize} ${formatFocalLengthBadge(s.focalLength)} / ${s.cameraWorkName} — ${s.shortTitle}`
+        `[${s.done ? '✓' : ' '}] #${idx + 1} (${start}-${end}s) ${s.shotSize} ${focalDisplay} / ${s.cameraWorkName} — ${s.shortTitle}`
       );
     });
 
@@ -1421,6 +1773,59 @@ export function App() {
                 }`}
               >
                 ボード
+              </button>
+            )}
+
+            {cloudUser ? (
+              <button
+                type="button"
+                onClick={() => setShowCloudModal(true)}
+                className="ml-1 inline-flex items-center justify-center sm:min-w-[92px] gap-1.5 px-2.5 py-1 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-50 dark:hover:bg-zinc-700 transition"
+                title={
+                  cloudSyncError
+                    ? `クラウド同期エラー: ${cloudSyncError}`
+                    : `Google同期 (${cloudUser.email || cloudUser.displayName || 'ログイン中'})`
+                }
+              >
+                <span
+                  className={`w-1.5 h-1.5 rounded-full ${
+                    cloudSyncStatus === 'error'
+                      ? 'bg-red-500'
+                      : cloudSyncStatus === 'syncing'
+                        ? 'bg-amber-500 animate-pulse'
+                        : 'bg-emerald-500'
+                  }`}
+                />
+                <Cloud className="w-3.5 h-3.5 text-zinc-600 dark:text-zinc-300" />
+                <span className="hidden sm:inline font-medium max-w-[84px] truncate">
+                  {cloudSyncStatus === 'syncing'
+                    ? '同期中...'
+                    : cloudUser.displayName?.split(' ')[0] || '同期済み'}
+                </span>
+              </button>
+            ) : firebaseReady ? (
+              <button
+                type="button"
+                onClick={() => void handleGoogleSignIn()}
+                className="ml-1 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-50 dark:hover:bg-zinc-700 transition"
+                title="GoogleログインしてPCとスマホでプランを同期"
+              >
+                <LogIn className="w-3.5 h-3.5 text-amber-500" />
+                <span className="hidden sm:inline font-medium">
+                  Googleログイン
+                </span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setShowCloudModal(true)}
+                className="ml-1 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-50 dark:hover:bg-zinc-700 transition"
+                title="PC⇔スマホ クラウド同期（Firebase無料枠設定）"
+              >
+                <CloudOff className="w-3.5 h-3.5 text-zinc-400" />
+                <span className="hidden sm:inline font-medium">
+                  クラウド同期
+                </span>
               </button>
             )}
 
@@ -1546,6 +1951,21 @@ export function App() {
                           setProjects((prev) =>
                             prev.filter((item) => item.id !== proj.id)
                           );
+                          setAudioUrlMap((prev) => {
+                            const oldUrl = prev[proj.id];
+                            if (oldUrl && oldUrl.startsWith('blob:')) {
+                              URL.revokeObjectURL(oldUrl);
+                            }
+                            const next = { ...prev };
+                            delete next[proj.id];
+                            return next;
+                          });
+                          void deleteProjectAudioBlob(proj.id);
+                          void deleteProjectStoryboards(proj.id);
+                          delete lastCloudSyncedStampRef.current[proj.id];
+                          if (cloudUser) {
+                            void deleteCloudProject(cloudUser.uid, proj.id);
+                          }
                         }}
                         className="p-1.5 rounded-lg text-zinc-400 hover:text-red-500 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition"
                         title="削除"
@@ -1799,15 +2219,18 @@ export function App() {
                       <button
                         key={tag}
                         type="button"
-                        onClick={() =>
+                        onClick={() => {
+                          if (!active && tag === '夜景' && formTimeOfDay === 'day') {
+                            setFormTimeOfDay('night');
+                          }
                           setFormLocations((prev) =>
                             prev.includes(tag)
                               ? prev.length > 1
                                 ? prev.filter((t) => t !== tag)
                                 : prev
                               : [...prev, tag]
-                          )
-                        }
+                          );
+                        }}
                         className={`px-2.5 py-1 rounded-lg text-xs border transition ${
                           active
                             ? 'bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 border-zinc-900 dark:border-zinc-100 font-medium'
@@ -1818,6 +2241,28 @@ export function App() {
                       </button>
                     );
                   })}
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs text-zinc-500 mb-1.5">
+                  時間帯
+                </label>
+                <div className="grid grid-cols-4 gap-1.5 bg-zinc-100 dark:bg-[#141519] p-1 rounded-lg max-w-xs">
+                  {TIME_OF_DAY_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      onClick={() => setFormTimeOfDay(opt.value)}
+                      className={`py-1 rounded-md text-xs font-medium transition ${
+                        formTimeOfDay === opt.value
+                          ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-white shadow-sm'
+                          : 'text-zinc-500'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
                 </div>
               </div>
 
@@ -1875,6 +2320,145 @@ export function App() {
                   </div>
                 </div>
               )}
+
+              {/* 持っていくレンズ・画角（任意・複数追加可） */}
+              <div className="pt-2 border-t border-zinc-100 dark:border-zinc-800 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-xs text-zinc-500">
+                    持っていくレンズ（任意・フルサイズ換算）
+                  </label>
+                  <span className="text-[11px] text-zinc-400">
+                    ※APS-Cは約1.5倍換算
+                  </span>
+                </div>
+
+                <div className="flex flex-wrap gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setFormCameraLenses([])}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] border transition ${
+                      formCameraLenses.length === 0
+                        ? 'bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 border-zinc-900 dark:border-zinc-100 font-medium'
+                        : 'bg-white dark:bg-[#141519] text-zinc-600 dark:text-zinc-400 border-zinc-200 dark:border-zinc-800'
+                    }`}
+                  >
+                    指定なし
+                  </button>
+                  {LENS_PRESETS.map((preset) => {
+                    const isMatch =
+                      formCameraLenses.length === preset.lenses.length &&
+                      preset.lenses.every(
+                        (pl, idx) =>
+                          formCameraLenses[idx]?.minMm === pl.minMm &&
+                          formCameraLenses[idx]?.maxMm === pl.maxMm
+                      );
+                    return (
+                      <button
+                        key={preset.label}
+                        type="button"
+                        onClick={() =>
+                          setFormCameraLenses(
+                            preset.lenses.map((l, idx) => ({
+                              id: `preset-${Date.now()}-${idx}`,
+                              ...l,
+                            }))
+                          )
+                        }
+                        className={`px-2.5 py-1 rounded-lg text-[11px] border transition ${
+                          isMatch
+                            ? 'bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 border-zinc-900 dark:border-zinc-100 font-medium'
+                            : 'bg-white dark:bg-[#141519] text-zinc-600 dark:text-zinc-400 border-zinc-200 dark:border-zinc-800'
+                        }`}
+                      >
+                        {preset.label}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {formCameraLenses.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5 pt-0.5">
+                    {formCameraLenses.map((lens) => (
+                      <span
+                        key={lens.id}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-500/30 font-medium"
+                      >
+                        {lens.minMm === lens.maxMm
+                          ? `${lens.minMm}mm 単焦点`
+                          : `${lens.minMm}-${lens.maxMm}mm`}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setFormCameraLenses((prev) =>
+                              prev.filter((item) => item.id !== lens.id)
+                            )
+                          }
+                          className="text-amber-700/70 dark:text-amber-300/70 hover:text-amber-900 dark:hover:text-white"
+                          title="このレンズを削除"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <input
+                    type="number"
+                    min={10}
+                    max={200}
+                    value={lensMinInput}
+                    onChange={(e) => setLensMinInput(e.target.value)}
+                    placeholder="24"
+                    className="w-16 bg-zinc-50 dark:bg-[#141519] border border-zinc-200 dark:border-zinc-700 rounded-lg px-2 py-1 text-xs"
+                  />
+                  <span className="text-xs text-zinc-400">mm 〜</span>
+                  <input
+                    type="number"
+                    min={10}
+                    max={200}
+                    value={lensMaxInput}
+                    onChange={(e) => setLensMaxInput(e.target.value)}
+                    placeholder="単焦点は空欄"
+                    className="w-28 bg-zinc-50 dark:bg-[#141519] border border-zinc-200 dark:border-zinc-700 rounded-lg px-2 py-1 text-xs"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const rawMin = Number.parseInt(lensMinInput, 10);
+                      if (!Number.isFinite(rawMin)) return;
+                      const minMm = Math.max(10, Math.min(200, rawMin));
+                      const rawMax = lensMaxInput.trim()
+                        ? Number.parseInt(lensMaxInput, 10)
+                        : minMm;
+                      const maxMm = Number.isFinite(rawMax)
+                        ? Math.max(minMm, Math.min(200, rawMax))
+                        : minMm;
+                      setFormCameraLenses((prev) => [
+                        ...prev,
+                        {
+                          id: `lens-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+                          minMm,
+                          maxMm,
+                        },
+                      ]);
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium bg-zinc-100 dark:bg-zinc-800 text-zinc-800 dark:text-zinc-200 hover:bg-zinc-200 dark:hover:bg-zinc-700"
+                  >
+                    <Plus className="w-3 h-3" />
+                    レンズ追加
+                  </button>
+                </div>
+
+                {formCameraLenses.length > 0 && (
+                  <p className="text-[11px] text-zinc-500">
+                    {hasZoomCapability(formCameraLenses)
+                      ? 'ズームレンズあり：対応焦点距離に合わせ、ズームワークも自動候補に含めます。'
+                      : '単焦点のみ：範囲外の画角を所持レンズに合わせ、ズーム系ワークを自動で除外します。'}
+                  </p>
+                )}
+              </div>
             </div>
 
             {/* Card 3: 情緒・ワーク量 */}
@@ -2383,6 +2967,15 @@ export function App() {
                     aspectRatio={activeProject.aspectRatio}
                     subject={activeProject.subject}
                     projectPersonCount={activeProject.personCount}
+                    locationTags={activeProject.locationTags}
+                    timeOfDay={activeProject.timeOfDay}
+                    onChangeTimeOfDay={(t) =>
+                      updateActiveProject((proj) => ({
+                        ...proj,
+                        timeOfDay: t,
+                      }))
+                    }
+                    theme={theme}
                     externalProgress={
                       isTimelinePlaying || isScrubbingPlayhead
                         ? (playheadActiveInfo?.localProgress ?? null)
@@ -2427,7 +3020,7 @@ export function App() {
                           <button
                             type="button"
                             onClick={handleToggleTimelinePlay}
-                            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg font-semibold transition ${
+                            className={`inline-flex items-center justify-center min-w-[96px] gap-1.5 px-3.5 py-1.5 rounded-lg font-semibold transition ${
                               isTimelinePlaying
                                 ? 'bg-red-500 text-white'
                                 : 'bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 hover:opacity-90'
@@ -2461,7 +3054,7 @@ export function App() {
                             -3s
                           </button>
 
-                          <span className="font-mono text-xs px-2.5 py-1 rounded-lg bg-zinc-100 dark:bg-zinc-900 text-zinc-800 dark:text-zinc-200">
+                          <span className="font-mono tabular-nums text-xs px-2.5 py-1 rounded-lg bg-zinc-100 dark:bg-zinc-900 text-zinc-800 dark:text-zinc-200 min-w-[98px] text-center">
                             {playheadSec.toFixed(1)}s / {activeProject.durationSec}s
                           </span>
 
@@ -2505,6 +3098,7 @@ export function App() {
                         <audio
                           ref={audioRef}
                           src={activeAudioUrl}
+                          preload="auto"
                           onEnded={() => setIsTimelinePlaying(false)}
                           className="hidden"
                         />
@@ -2646,10 +3240,10 @@ export function App() {
                 {/* ③ 選択中の1カットだけを編集できるクリーンカード */}
                 {selectedShot && (
                   <div className="bg-white dark:bg-[#1c1e23] border border-zinc-200 dark:border-zinc-800 rounded-2xl p-5 space-y-4 shadow-sm">
-                    <div className="flex flex-wrap items-start justify-between gap-3">
-                      <div className="space-y-1">
+                    <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+                      <div className="space-y-1 min-w-0 flex-1">
                         <div className="flex items-center gap-2 text-xs text-zinc-500">
-                          <span className="font-mono font-bold text-zinc-900 dark:text-white">
+                          <span className="font-mono tabular-nums font-bold text-zinc-900 dark:text-white">
                             #{selectedShotIndex + 1}
                           </span>
                           <span className="inline-flex items-center gap-1">
@@ -2659,15 +3253,21 @@ export function App() {
                             {SECTION_META[selectedShot.section].label}
                           </span>
                           <span>·</span>
-                          <span>
+                          <span className="truncate">
                             {ORIENTATION_LABELS[selectedShot.orientation].split(' ')[0]} /{' '}
                             {ANGLE_LABELS[selectedShot.angle]}
                           </span>
                         </div>
-                        <h2 className="text-base sm:text-lg font-bold text-zinc-900 dark:text-white">
+                        <h2
+                          className="text-base sm:text-lg font-bold text-zinc-900 dark:text-white truncate"
+                          title={selectedShot.shortTitle}
+                        >
                           {selectedShot.shortTitle}
                         </h2>
-                        <p className="text-xs text-zinc-600 dark:text-zinc-400">
+                        <p
+                          className="text-xs text-zinc-600 dark:text-zinc-400 line-clamp-2 min-h-[2.25rem]"
+                          title={selectedShot.text}
+                        >
                           {selectedShot.text}
                         </p>
                       </div>
@@ -2714,6 +3314,10 @@ export function App() {
                     <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-zinc-100 dark:border-zinc-800">
                       <div className="flex flex-wrap items-center gap-1">
                         {FOCAL_LENGTH_OPTIONS.map((opt) => {
+                          const covered = isFocalMmCoveredByLenses(
+                            getDefaultFocalMm(opt.value),
+                            activeProject.cameraLenses
+                          );
                           const active =
                             selectedShot.shotSize === opt.recommendedSize &&
                             selectedShot.focalLength === opt.value;
@@ -2721,6 +3325,10 @@ export function App() {
                             <button
                               key={opt.value}
                               type="button"
+                              disabled={!covered}
+                              title={
+                                covered ? undefined : '持っていくレンズの範囲外'
+                              }
                               onClick={() =>
                                 handleChangeShotOptics(
                                   selectedShot.id,
@@ -2729,9 +3337,11 @@ export function App() {
                                 )
                               }
                               className={`px-2.5 py-1 rounded-lg text-xs font-medium transition ${
-                                active
-                                  ? 'bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900'
-                                  : 'bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-700'
+                                !covered
+                                  ? 'bg-zinc-100/60 dark:bg-zinc-800/40 text-zinc-400 dark:text-zinc-600 opacity-45 cursor-not-allowed'
+                                  : active
+                                    ? 'bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900'
+                                    : 'bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-700'
                               }`}
                             >
                               {opt.recommendedSize} {opt.value}
@@ -2866,7 +3476,7 @@ export function App() {
                               {startSec.toFixed(1)}-{endSec.toFixed(1)}s
                             </span>
                             <span className="text-zinc-700 dark:text-zinc-300 w-20 shrink-0">
-                              {shot.shotSize} {shot.focalLength}
+                              {shot.shotSize} {formatEffectiveShotFocal(shot)}
                             </span>
                             <span className="text-zinc-900 dark:text-zinc-100 truncate">
                               {shot.shortTitle}
@@ -2895,7 +3505,7 @@ export function App() {
               </div>
             )}
 
-            {/* ---------------- TAB 3: 現場で撮る（チェックリスト専用） ---------------- */}
+            {/* ---------------- TAB 3: 現場で撮る（チェックリスト＋軽量3コマ絵コンテ） ---------------- */}
             {boardTab === 'shoot' && (
               <div className="space-y-4">
                 {(() => {
@@ -2904,17 +3514,35 @@ export function App() {
                   ).length;
                   const total = activeProject.shots.length;
                   const pct = total > 0 ? Math.round((doneCount / total) * 100) : 0;
+                  const hasBakedCount = activeProject.shots.filter((s) =>
+                    Boolean(bakedStoryboards[s.id])
+                  ).length;
 
                   return (
-                    <div className="bg-white dark:bg-[#1c1e23] border border-zinc-200 dark:border-zinc-800 rounded-2xl p-4 space-y-2">
-                      <div className="flex items-center justify-between text-xs font-semibold">
+                    <div className="bg-white dark:bg-[#1c1e23] border border-zinc-200 dark:border-zinc-800 rounded-2xl p-4 space-y-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-semibold">
                         <span className="inline-flex items-center gap-1.5 text-zinc-700 dark:text-zinc-200">
                           <ClipboardCheck className="w-4 h-4 text-amber-500" />
                           撮影進捗 {doneCount} / {total} カット
                         </span>
-                        <span className="font-mono text-zinc-900 dark:text-white">
-                          {pct}%
-                        </span>
+                        <div className="flex items-center gap-2.5">
+                          <button
+                            type="button"
+                            onClick={handleBakeStoryboards}
+                            disabled={isBakingStoryboards}
+                            className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-semibold bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 hover:opacity-90 disabled:opacity-50 transition"
+                          >
+                            <Film className="w-3.5 h-3.5" />
+                            {isBakingStoryboards
+                              ? '生成中...'
+                              : hasBakedCount > 0
+                                ? '絵コンテ更新'
+                                : '3コマ絵コンテ生成'}
+                          </button>
+                          <span className="font-mono text-zinc-900 dark:text-white">
+                            {pct}%
+                          </span>
+                        </div>
                       </div>
                       <div className="w-full h-2 bg-zinc-100 dark:bg-zinc-800 rounded-full overflow-hidden">
                         <div
@@ -2929,75 +3557,98 @@ export function App() {
                 <div className="space-y-2.5">
                   {shotTimings.map(({ shot, index }) => {
                     const cw = getCameraWorkById(shot.cameraWorkId);
+                    const frames = bakedStoryboards[shot.id];
                     return (
                       <div
                         key={shot.id}
-                        className={`bg-white dark:bg-[#1c1e23] border rounded-2xl p-4 flex items-start justify-between gap-3 transition ${
+                        className={`bg-white dark:bg-[#1c1e23] border rounded-2xl p-4 space-y-3 transition ${
                           shot.done
                             ? 'border-zinc-200 dark:border-zinc-800 opacity-55'
                             : 'border-zinc-200 dark:border-zinc-800'
                         }`}
                       >
-                        <div className="flex items-start gap-3.5 min-w-0">
-                          <button
-                            type="button"
-                            onClick={() => handleToggleShotDone(shot.id)}
-                            className={`mt-0.5 w-7 h-7 rounded-lg border flex items-center justify-center shrink-0 transition ${
-                              shot.done
-                                ? 'bg-zinc-900 dark:bg-zinc-100 border-zinc-900 dark:border-zinc-100 text-white dark:text-zinc-900'
-                                : 'bg-zinc-50 dark:bg-zinc-900 border-zinc-300 dark:border-zinc-700'
-                            }`}
-                          >
-                            {shot.done && <Check className="w-4 h-4 stroke-[3]" />}
-                          </button>
-
-                          <div className="space-y-1 min-w-0">
-                            <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-500">
-                              <span className="font-mono font-bold text-zinc-900 dark:text-white">
-                                #{index + 1}
-                              </span>
-                              <span>
-                                {shot.shotSize} {shot.focalLength}
-                              </span>
-                              <span>·</span>
-                              <span className="font-medium text-zinc-700 dark:text-zinc-300">
-                                {cw.shortName}
-                              </span>
-                              <span>·</span>
-                              <span className="font-mono">
-                                編集 {shot.durationSec}s (現場{' '}
-                                {(shot.durationSec + 2).toFixed(0)}s〜)
-                              </span>
-                            </div>
-
-                            <h3
-                              className={`text-sm sm:text-base font-bold ${
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="flex items-start gap-3.5 min-w-0">
+                            <button
+                              type="button"
+                              onClick={() => handleToggleShotDone(shot.id)}
+                              className={`mt-0.5 w-7 h-7 rounded-lg border flex items-center justify-center shrink-0 transition ${
                                 shot.done
-                                  ? 'line-through text-zinc-400'
-                                  : 'text-zinc-900 dark:text-white'
+                                  ? 'bg-zinc-900 dark:bg-zinc-100 border-zinc-900 dark:border-zinc-100 text-white dark:text-zinc-900'
+                                  : 'bg-zinc-50 dark:bg-zinc-900 border-zinc-300 dark:border-zinc-700'
                               }`}
                             >
-                              {shot.shortTitle}
-                            </h3>
+                              {shot.done && <Check className="w-4 h-4 stroke-[3]" />}
+                            </button>
 
-                            <p className="text-xs text-zinc-600 dark:text-zinc-400">
-                              撮り方: {cw.companionTip}
-                            </p>
+                            <div className="space-y-1 min-w-0">
+                              <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-500">
+                                <span className="font-mono font-bold text-zinc-900 dark:text-white">
+                                  #{index + 1}
+                                </span>
+                                <span>
+                                  {shot.shotSize} {formatEffectiveShotFocal(shot)}
+                                </span>
+                                <span>·</span>
+                                <span className="font-medium text-zinc-700 dark:text-zinc-300">
+                                  {cw.shortName}
+                                </span>
+                                <span>·</span>
+                                <span className="font-mono">
+                                  編集 {shot.durationSec}s (現場{' '}
+                                  {(shot.durationSec + 2).toFixed(0)}s〜)
+                                </span>
+                              </div>
+
+                              <h3
+                                className={`text-sm sm:text-base font-bold ${
+                                  shot.done
+                                    ? 'line-through text-zinc-400'
+                                    : 'text-zinc-900 dark:text-white'
+                                }`}
+                              >
+                                {shot.shortTitle}
+                              </h3>
+
+                              <p className="text-xs text-zinc-600 dark:text-zinc-400">
+                                撮り方: {cw.companionTip}
+                              </p>
+                            </div>
                           </div>
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedShotId(shot.id);
+                              setShow3DStudio(true);
+                              setBoardTab('compose');
+                            }}
+                            className="shrink-0 inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-medium bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-200 dark:hover:bg-zinc-700"
+                          >
+                            <Camera className="w-3.5 h-3.5" />
+                            3D
+                          </button>
                         </div>
 
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setSelectedShotId(shot.id);
-                            setShow3DStudio(true);
-                            setBoardTab('compose');
-                          }}
-                          className="shrink-0 inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-medium bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-200 dark:hover:bg-zinc-700"
-                        >
-                          <Camera className="w-3.5 h-3.5" />
-                          3D
-                        </button>
+                        {frames && (
+                          <div className="grid grid-cols-3 gap-2 pt-1 pl-10">
+                            {(['開始', '途中', '終了'] as const).map((label, fIdx) => (
+                              <div key={label} className="space-y-1">
+                                <div className="rounded-lg overflow-hidden border border-zinc-200 dark:border-zinc-700 bg-slate-100 dark:bg-slate-900">
+                                  <img
+                                    src={frames[fIdx]}
+                                    alt={`${shot.shortTitle} (${label})`}
+                                    loading="lazy"
+                                    className="w-full h-auto block"
+                                  />
+                                </div>
+                                <div className="text-[10px] text-center text-zinc-400 font-medium">
+                                  {label}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
                       </div>
                     );
                   })}
@@ -3302,6 +3953,207 @@ export function App() {
                 </button>
               </div>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* クラウド同期・Googleログインモーダル */}
+      {showCloudModal && (
+        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white dark:bg-[#1c1e23] border border-zinc-200 dark:border-zinc-800 rounded-2xl max-w-lg w-full p-5 sm:p-6 space-y-4 shadow-2xl my-8">
+            <div className="flex items-start justify-between gap-2">
+              <div className="space-y-1">
+                <h2 className="text-base sm:text-lg font-bold text-zinc-900 dark:text-white flex items-center gap-2">
+                  <Cloud className="w-4 h-4 text-amber-500" />
+                  PC⇔スマホ クラウド同期
+                </h2>
+                <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                  Googleログインで撮影プランと3コマ絵コンテ画像を自動同期します（クレカ不要・無料枠）。
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowCloudModal(false)}
+                className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-700 dark:hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {!firebaseReady ? (
+              <div className="space-y-3 text-xs">
+                <div className="rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60 p-3 text-amber-900 dark:text-amber-200 leading-relaxed">
+                  現在 Firebase の環境変数が未設定のため、ローカル保存（端末内のみ）で動作しています。以下の4ステップで無料同期を有効にできます。
+                </div>
+
+                <ol className="space-y-1.5 list-decimal list-inside text-zinc-700 dark:text-zinc-300 leading-relaxed">
+                  <li>Firebase Console で新規プロジェクトを作成（Spark 無料プラン / クレカ不要）</li>
+                  <li>Authentication → Sign-in method で「Google」を有効化</li>
+                  <li>Firestore Database を作成し、下のセキュリティルールを適用</li>
+                  <li>プロジェクトの <code className="px-1 py-0.5 rounded bg-zinc-100 dark:bg-zinc-800">.env.local</code>（本番は Vercel 等）にキーを設定して再起動</li>
+                </ol>
+
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold text-zinc-700 dark:text-zinc-300">
+                      .env.local テンプレート
+                    </span>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await navigator.clipboard.writeText(ENV_LOCAL_TEMPLATE);
+                        triggerNotice('.env.local テンプレートをコピーしました');
+                      }}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 font-medium"
+                    >
+                      <Copy className="w-3 h-3" />
+                      コピー
+                    </button>
+                  </div>
+                  <pre className="p-2.5 rounded-xl bg-zinc-50 dark:bg-[#141519] border border-zinc-200 dark:border-zinc-800 text-[11px] font-mono overflow-x-auto text-zinc-700 dark:text-zinc-300">
+                    {ENV_LOCAL_TEMPLATE}
+                  </pre>
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold text-zinc-700 dark:text-zinc-300">
+                      Firestore セキュリティルール (firestore.rules)
+                    </span>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await navigator.clipboard.writeText(
+                          FIRESTORE_RULES_SNIPPET
+                        );
+                        triggerNotice('Firestore ルールをコピーしました');
+                      }}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-zinc-200 dark:border-zinc-700 text-zinc-700 dark:text-zinc-200 font-medium"
+                    >
+                      <Copy className="w-3 h-3" />
+                      コピー
+                    </button>
+                  </div>
+                  <pre className="p-2.5 rounded-xl bg-zinc-50 dark:bg-[#141519] border border-zinc-200 dark:border-zinc-800 text-[11px] font-mono overflow-x-auto text-zinc-700 dark:text-zinc-300">
+                    {FIRESTORE_RULES_SNIPPET}
+                  </pre>
+                </div>
+              </div>
+            ) : !cloudUser ? (
+              <div className="space-y-4 text-xs">
+                <div className="rounded-xl bg-zinc-50 dark:bg-[#141519] border border-zinc-200 dark:border-zinc-800 p-3.5 space-y-1.5 text-zinc-600 dark:text-zinc-300">
+                  <p>
+                    <strong className="text-zinc-900 dark:text-zinc-100">
+                      同期されるデータ：
+                    </strong>
+                    カット割り・波形ピーク・レンズ/時間帯設定・撮影チェック状態・3コマ絵コンテ画像
+                  </p>
+                  <p>
+                    <strong className="text-zinc-900 dark:text-zinc-100">
+                      端末内のみ：
+                    </strong>
+                    音源ファイル本体（MP3/M4A 等）は容量と権利保護のためブラウザ内（IndexedDB）のみに保持します。
+                  </p>
+                </div>
+
+                {cloudSyncError && (
+                  <p className="text-xs text-red-500">{cloudSyncError}</p>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => void handleGoogleSignIn()}
+                  className="w-full py-2.5 rounded-xl text-xs font-semibold bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 hover:opacity-90 transition inline-flex items-center justify-center gap-2"
+                >
+                  <LogIn className="w-4 h-4" />
+                  Googleアカウントでログインして同期
+                </button>
+              </div>
+            ) : (
+              <div className="space-y-4 text-xs">
+                <div className="flex items-center justify-between gap-3 p-3.5 rounded-xl bg-zinc-50 dark:bg-[#141519] border border-zinc-200 dark:border-zinc-800">
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="font-semibold text-zinc-900 dark:text-white truncate">
+                      {cloudUser.displayName || 'Googleユーザー'}
+                    </div>
+                    {cloudUser.email && (
+                      <div className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
+                        {cloudUser.email}
+                      </div>
+                    )}
+                  </div>
+                  <div className="text-right shrink-0">
+                    <span
+                      className={`inline-flex items-center gap-1.5 font-medium ${
+                        cloudSyncStatus === 'error'
+                          ? 'text-red-500'
+                          : cloudSyncStatus === 'syncing'
+                            ? 'text-amber-600 dark:text-amber-400'
+                            : 'text-emerald-600 dark:text-emerald-400'
+                      }`}
+                    >
+                      <span
+                        className={`w-2 h-2 rounded-full ${
+                          cloudSyncStatus === 'error'
+                            ? 'bg-red-500'
+                            : cloudSyncStatus === 'syncing'
+                              ? 'bg-amber-500 animate-pulse'
+                              : 'bg-emerald-500'
+                        }`}
+                      />
+                      {cloudSyncStatus === 'syncing'
+                        ? '同期中...'
+                        : cloudSyncStatus === 'error'
+                          ? 'エラー'
+                          : '同期済み'}
+                    </span>
+                    {lastCloudSyncAt && (
+                      <div className="text-[10px] text-zinc-400 mt-0.5">
+                        最終同期 {lastCloudSyncAt}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {cloudSyncError && (
+                  <p className="text-xs text-red-500 bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900/60 rounded-xl p-2.5">
+                    {cloudSyncError}
+                  </p>
+                )}
+
+                <div className="rounded-xl bg-zinc-50 dark:bg-[#141519] border border-zinc-200 dark:border-zinc-800 p-3 text-[11px] text-zinc-500 dark:text-zinc-400 leading-relaxed">
+                  プラン・チェック・3コマ絵コンテ画像は自動同期されます（音源ファイル本体は端末内のみに保持）。
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={cloudSyncStatus === 'syncing'}
+                    onClick={() =>
+                      void syncProjectsWithCloud(cloudUser.uid, {
+                        syncActiveStoryboard: true,
+                      })
+                    }
+                    className="flex-1 py-2.5 rounded-xl text-xs font-semibold bg-amber-500 text-zinc-950 hover:bg-amber-400 disabled:opacity-50 transition inline-flex items-center justify-center gap-1.5"
+                  >
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 ${
+                        cloudSyncStatus === 'syncing' ? 'animate-spin' : ''
+                      }`}
+                    />
+                    今すぐ同期
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleGoogleSignOut()}
+                    className="px-4 py-2.5 rounded-xl text-xs font-semibold border border-zinc-200 dark:border-zinc-700 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-50 dark:hover:bg-zinc-800 transition inline-flex items-center gap-1.5"
+                  >
+                    <LogOut className="w-3.5 h-3.5" />
+                    ログアウト
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}

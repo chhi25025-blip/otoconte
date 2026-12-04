@@ -391,4 +391,83 @@ describe('OtoConte v2.3 Composition Variety, Audio Trimming & Timeline Tests', (
     expect(res.suggestedClimaxSec).toBeGreaterThanOrEqual(13.0);
     expect(res.suggestedClimaxSec).toBeLessThanOrEqual(18.0);
   });
+
+  it('enforces maxPerPlan limits, excludes specialOnly works, and avoids dutch-angle for romantic/kirakira plans', () => {
+    const shots = generateShotsForPattern(
+      {
+        ...sampleInput,
+        durationSec: 60,
+        motionIntensity: 'high',
+        emotions: ['ロマンチック', 'きらきら', 'シネマティック'],
+      },
+      'C'
+    );
+
+    const countOf = (id: string) =>
+      shots.filter((s) => s.cameraWorkId === id).length;
+
+    expect(countOf('arc-circle')).toBeLessThanOrEqual(1);
+    expect(countOf('whip-pan')).toBeLessThanOrEqual(1);
+    expect(countOf('rack-focus')).toBeLessThanOrEqual(2);
+    expect(countOf('handheld')).toBeLessThanOrEqual(2);
+    expect(countOf('dolly-zoom')).toBe(0);
+    expect(shots.some((s) => s.angle === 'dutch-angle')).toBe(false);
+  });
+
+  it('snaps focal lengths to carried lenses and disables zoom works when only prime lenses are provided', () => {
+    const primeShots = generateShotsForPattern(
+      {
+        ...sampleInput,
+        durationSec: 45,
+        motionIntensity: 'high',
+        cameraLenses: [{ id: 'p35', minMm: 35, maxMm: 35 }],
+      },
+      'A'
+    );
+
+    for (const s of primeShots) {
+      expect(s.focalLength).toBe('35mm');
+      expect(['zoom-in', 'zoom-out', 'dolly-zoom']).not.toContain(s.cameraWorkId);
+    }
+
+    const zoomShots = generateShotsForPattern(
+      {
+        ...sampleInput,
+        durationSec: 45,
+        cameraLenses: [{ id: 'z28-70', minMm: 28, maxMm: 70 }],
+      },
+      'A'
+    );
+
+    for (const s of zoomShots) {
+      const effectiveMm =
+        s.cameraAdjust?.focalLengthMm ??
+        Number.parseInt(s.focalLength.replace('mm', ''), 10);
+      expect(effectiveMm).toBeGreaterThanOrEqual(28);
+      expect(effectiveMm).toBeLessThanOrEqual(70);
+    }
+  });
+
+  it('never leaks 85mm or 16mm focal lengths or text mentions when 24-70mm lens kit is configured', () => {
+    const shots = generateShotsForPattern(
+      {
+        ...sampleInput,
+        durationSec: 60,
+        cameraLenses: [{ id: 'z24-70', minMm: 24, maxMm: 70 }],
+      },
+      'A'
+    );
+
+    for (const s of shots) {
+      expect(s.focalLength).not.toBe('85mm');
+      expect(s.focalLength).not.toBe('16mm');
+      const effectiveMm =
+        s.cameraAdjust?.focalLengthMm ??
+        Number.parseInt(s.focalLength.replace('mm', ''), 10);
+      expect(effectiveMm).toBeGreaterThanOrEqual(24);
+      expect(effectiveMm).toBeLessThanOrEqual(70);
+      expect(s.shortTitle).not.toMatch(/(?<!\d)(16|85)mm/);
+      expect(s.text).not.toMatch(/(?<!\d)(16|85)mm/);
+    }
+  });
 });

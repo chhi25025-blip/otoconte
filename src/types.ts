@@ -11,6 +11,7 @@ export type StageSceneType = 'person' | 'landscape' | 'street' | 'table';
 export type SpotWeight = 'main' | 'bridge' | 'skip';
 export type FocusTarget = 'subject' | 'background' | 'foreground';
 export type PersonCountMode = 1 | 2;
+export type TimeOfDay = 'morning' | 'day' | 'sunset' | 'night';
 
 export type SubjectOrientation =
   | 'landscape-only'
@@ -45,6 +46,18 @@ export interface CameraWork {
   effect: string;
   companionTip: string;
   caution?: string;
+  synonyms?: string[];
+  easing?: string;
+  difficulty?: '低' | '中' | '高';
+  maxPerPlan?: number | null;
+  specialOnly?: boolean;
+}
+
+export interface CameraLensSpec {
+  id: string;
+  label?: string;
+  minMm: number;
+  maxMm: number;
 }
 
 export interface CameraAdjustment {
@@ -149,6 +162,8 @@ export interface Project {
   locationTags: string[];
   subject: string;
   personCount?: PersonCountMode;
+  cameraLenses?: CameraLensSpec[];
+  timeOfDay?: TimeOfDay;
   songTitle?: string;
   durationSec: number;
   audioTrimStartSec?: number;
@@ -169,4 +184,5 @@ export interface Project {
   audioFileName?: string;
   isAudioDriven?: boolean;
   createdAt: string;
+  updatedAt?: string;
 }

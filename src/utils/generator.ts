@@ -5,11 +5,16 @@ import {
   SHOT_TEMPLATES,
   getCameraWorkById,
   getDefaultFocalForShotSize,
+  getDefaultFocalMm,
+  hasZoomCapability,
+  isFocalMmCoveredByLenses,
   isShotWithPerson,
+  snapFocalForLenses,
 } from '../data/knowledgeBase';
 import {
   AspectRatio,
   CameraAngleType,
+  CameraLensSpec,
   EmotionCurveType,
   FocalLengthOption,
   MotionIntensity,
@@ -24,6 +29,7 @@ import {
   ShotTemplate,
   SpotPlanItem,
   SubjectOrientation,
+  TimeOfDay,
   ToneType,
 } from '../types';
 import {
@@ -85,6 +91,8 @@ export interface GenerationInput {
   locationTags: string[];
   subject: string;
   personCount?: PersonCountMode;
+  cameraLenses?: CameraLensSpec[];
+  timeOfDay?: TimeOfDay;
   songTitle?: string;
   durationSec: number;
   audioTrimStartSec?: number;
@@ -173,6 +181,39 @@ const PERSON_ONLY_CAMERA_WORKS = new Set([
   'frame-in-out',
 ]);
 
+const ZOOM_CAMERA_WORKS = new Set(['zoom-in', 'zoom-out', 'dolly-zoom']);
+
+function sanitizeFocalMentionsForLenses(
+  text: string,
+  effectiveMm: number,
+  lenses?: CameraLensSpec[]
+): string {
+  if (!lenses || lenses.length === 0) return text;
+  return text.replace(/(?<!\d)(16|24|35|50|85)mm/g, (full, mmStr: string) => {
+    const mm = Number.parseInt(mmStr, 10);
+    return isFocalMmCoveredByLenses(mm, lenses) ? full : `${effectiveMm}mm`;
+  });
+}
+
+function isCameraWorkAllowedForAutoPlan(
+  cwId: string,
+  usedCameraWorkCounts: Record<string, number>,
+  cameraLenses?: CameraLensSpec[]
+): boolean {
+  const cw = getCameraWorkById(cwId);
+  if (cw.specialOnly) return false;
+  if (!hasZoomCapability(cameraLenses) && ZOOM_CAMERA_WORKS.has(cw.id)) {
+    return false;
+  }
+  if (
+    typeof cw.maxPerPlan === 'number' &&
+    (usedCameraWorkCounts[cw.id] || 0) >= cw.maxPerPlan
+  ) {
+    return false;
+  }
+  return true;
+}
+
 function pickDiverseMovingCameraWork(
   role: SectionRole,
   template: ShotTemplate,
@@ -181,7 +222,8 @@ function pickDiverseMovingCameraWork(
   usedCameraWorkCounts: Record<string, number>,
   isPersonShot: boolean,
   emotions: string[],
-  patternKey?: PatternKey
+  patternKey?: PatternKey,
+  cameraLenses?: CameraLensSpec[]
 ): string {
   const candidatesByRolePerson: Record<SectionRole, string[]> = {
     intro: [
@@ -197,6 +239,7 @@ function pickDiverseMovingCameraWork(
       'tracking-side',
       'truck-slide',
       'tracking-behind',
+      'handheld',
       'dolly-tilt-up',
       'pedestal-down',
       'zoom-in',
@@ -207,6 +250,7 @@ function pickDiverseMovingCameraWork(
       'dolly-in',
       'crane-rise',
       'arc-circle',
+      'handheld',
       'dolly-tilt-up',
       'truck-slide',
       'tracking-side',
@@ -228,6 +272,7 @@ function pickDiverseMovingCameraWork(
     ],
     build: [
       'truck-slide',
+      'handheld',
       'dolly-tilt-up',
       'pedestal-down',
       'zoom-in',
@@ -248,12 +293,16 @@ function pickDiverseMovingCameraWork(
     outro: ['dolly-back', 'zoom-out', 'pan-slow', 'pedestal-down', 'tilt-up'],
   };
 
+  const allowZoom = hasZoomCapability(cameraLenses);
   const rawPool = isPersonShot
     ? candidatesByRolePerson[role]
     : candidatesByRoleScenic[role];
-  const poolIds = isPersonShot
-    ? rawPool
-    : rawPool.filter((id) => !PERSON_ONLY_CAMERA_WORKS.has(id));
+  const poolIds = rawPool.filter((id) => {
+    if (!isPersonShot && PERSON_ONLY_CAMERA_WORKS.has(id)) return false;
+    if (!allowZoom && ZOOM_CAMERA_WORKS.has(id)) return false;
+    if (getCameraWorkById(id).specialOnly) return false;
+    return true;
+  });
 
   let bestId = poolIds[0] || 'dolly-in';
   let bestScore = -99999;
@@ -263,7 +312,10 @@ function pickDiverseMovingCameraWork(
     let score = 0;
 
     if (cwId === prevCameraWorkId) score -= 1000;
-    if (cwId === 'arc-circle' && (usedCameraWorkCounts['arc-circle'] || 0) >= 1) {
+    if (
+      typeof cw.maxPerPlan === 'number' &&
+      (usedCameraWorkCounts[cwId] || 0) >= cw.maxPerPlan
+    ) {
       score -= 1000;
     }
 
@@ -272,6 +324,20 @@ function pickDiverseMovingCameraWork(
     if (cwId === template.cameraWorkId) score += 14;
     if (cw.goodForRoles.includes(role)) score += 6;
     score += cw.goodForEmotions.filter((e) => emotions.includes(e)).length * 2.5;
+
+    // 画角サイズ×カメラワーク速度の適合スコア
+    if (
+      (template.shotSize === '超引き' || template.shotSize === '引き') &&
+      cw.speed === '速い'
+    ) {
+      score -= 18;
+    }
+    if (
+      (template.shotSize === '寄り' || template.shotSize === '超寄り') &&
+      cw.speed === 'ゆっくり'
+    ) {
+      score += 8;
+    }
 
     if (
       patternKey === 'C' &&
@@ -313,7 +379,8 @@ function selectBalancedCameraWork(
   usedCameraWorkCounts: Record<string, number>,
   isPersonShot: boolean,
   emotions: string[] = [],
-  patternKey?: PatternKey
+  patternKey?: PatternKey,
+  cameraLenses?: CameraLensSpec[]
 ): { id: string; name: string; reason: string } {
   const fixWork = getCameraWorkById('fix');
 
@@ -333,6 +400,11 @@ function selectBalancedCameraWork(
       !tmplWork.isStatic &&
       tmplWork.id !== prevCameraWorkId &&
       (isPersonShot || !PERSON_ONLY_CAMERA_WORKS.has(tmplWork.id)) &&
+      isCameraWorkAllowedForAutoPlan(
+        tmplWork.id,
+        usedCameraWorkCounts,
+        cameraLenses
+      ) &&
       (usedCameraWorkCounts[tmplWork.id] || 0) === 0;
     const peakWorkId = canUseTmplMove
       ? tmplWork.id
@@ -344,7 +416,8 @@ function selectBalancedCameraWork(
           usedCameraWorkCounts,
           isPersonShot,
           emotions,
-          patternKey
+          patternKey,
+          cameraLenses
         );
     const peakWork = getCameraWorkById(peakWorkId);
     return {
@@ -356,15 +429,22 @@ function selectBalancedCameraWork(
 
   const tmplWork = getCameraWorkById(template.cameraWorkId);
   const pickStaticWork = (): { id: string; name: string; reason: string } => {
+    const rackWork = getCameraWorkById('rack-focus');
+    const rackLimit = typeof rackWork.maxPerPlan === 'number' ? rackWork.maxPerPlan : 2;
     const canUseRackFocus =
       (template.orientation === 'foreground-reveal' ||
         template.orientation === 'over-shoulder' ||
         template.orientation === 'nature-detail') &&
       prevCameraWorkId !== 'rack-focus' &&
-      (usedCameraWorkCounts['rack-focus'] || 0) < 2;
+      (usedCameraWorkCounts['rack-focus'] || 0) < rackLimit;
     const canUseTmplStatic =
       tmplWork.isStatic &&
       tmplWork.id !== prevCameraWorkId &&
+      isCameraWorkAllowedForAutoPlan(
+        tmplWork.id,
+        usedCameraWorkCounts,
+        cameraLenses
+      ) &&
       (isPersonShot || !PERSON_ONLY_CAMERA_WORKS.has(tmplWork.id));
     const staticId = canUseTmplStatic
       ? tmplWork.id
@@ -389,7 +469,12 @@ function selectBalancedCameraWork(
     !tmplWork.isStatic &&
     tmplWork.id !== prevCameraWorkId &&
     (usedCameraWorkCounts[tmplWork.id] || 0) === 0 &&
-    (isPersonShot || !PERSON_ONLY_CAMERA_WORKS.has(tmplWork.id))
+    (isPersonShot || !PERSON_ONLY_CAMERA_WORKS.has(tmplWork.id)) &&
+    isCameraWorkAllowedForAutoPlan(
+      tmplWork.id,
+      usedCameraWorkCounts,
+      cameraLenses
+    )
   ) {
     return {
       id: tmplWork.id,
@@ -415,7 +500,8 @@ function selectBalancedCameraWork(
       usedCameraWorkCounts,
       isPersonShot,
       emotions,
-      patternKey
+      patternKey,
+      cameraLenses
     );
     const chosenWork = getCameraWorkById(chosenId);
     return {
@@ -507,6 +593,11 @@ export function generateShotsForPattern(
 
   const usedTemplateIds = new Set<string>();
   const usedCameraWorkCounts: Record<string, number> = {};
+  let dutchAngleCount = 0;
+  let highAngleCount = 0;
+  const avoidDutchForEmotion =
+    input.emotions.includes('ロマンチック') ||
+    input.emotions.includes('きらきら');
   const maxPersonShots = isNonPersonSubject
     ? 0
     : Math.max(2, Math.floor(segments.length * 0.55));
@@ -655,6 +746,28 @@ export function generateShotsForPattern(
         score += 6;
       }
 
+      if (
+        cand.angle === 'dutch-angle' &&
+        (avoidDutchForEmotion || dutchAngleCount >= 1)
+      ) {
+        score -= 500;
+      }
+      if (cand.angle === 'high-angle' && highAngleCount >= 2) {
+        score -= 40;
+      }
+      if (input.cameraLenses && input.cameraLenses.length > 0) {
+        if (
+          isFocalMmCoveredByLenses(
+            getDefaultFocalMm(cand.defaultFocalLength),
+            input.cameraLenses
+          )
+        ) {
+          score += 18;
+        } else {
+          score -= 18;
+        }
+      }
+
       if (score > bestScore) {
         bestScore = score;
         bestTemplate = cand;
@@ -663,6 +776,14 @@ export function generateShotsForPattern(
 
     usedTemplateIds.add(bestTemplate.id);
     prevCategory = bestTemplate.category;
+
+    const finalAngle: CameraAngleType =
+      bestTemplate.angle === 'dutch-angle' &&
+      (avoidDutchForEmotion || dutchAngleCount >= 1)
+        ? 'eye-level'
+        : bestTemplate.angle;
+    if (finalAngle === 'dutch-angle') dutchAngleCount++;
+    if (finalAngle === 'high-angle') highAngleCount++;
 
     let finalShotSize: ShotSize = bestTemplate.shotSize;
     if (prevShotSize && finalShotSize === prevShotSize) {
@@ -700,12 +821,34 @@ export function generateShotsForPattern(
 
     prevShotSize = finalShotSize;
     prevOrientation = finalOrientation;
-    prevAngle = bestTemplate.angle;
+    prevAngle = finalAngle;
 
-    const focalLength: FocalLengthOption =
+    const rawFocalLength: FocalLengthOption =
       finalShotSize === bestTemplate.shotSize
         ? bestTemplate.defaultFocalLength
         : getDefaultFocalForShotSize(finalShotSize);
+    const snappedFocal = snapFocalForLenses(rawFocalLength, input.cameraLenses);
+    const focalLength: FocalLengthOption = snappedFocal.focalLength;
+    const effectiveMm = snappedFocal.exactMm ?? getDefaultFocalMm(focalLength);
+    const adjustOverrideMm =
+      snappedFocal.exactMm !== undefined
+        ? snappedFocal.exactMm
+        : bestTemplate.defaultCameraAdjust?.focalLengthMm !== undefined &&
+            !isFocalMmCoveredByLenses(
+              bestTemplate.defaultCameraAdjust.focalLengthMm,
+              input.cameraLenses
+            )
+          ? effectiveMm
+          : undefined;
+    const mergedCameraAdjust =
+      bestTemplate.defaultCameraAdjust || adjustOverrideMm !== undefined
+        ? {
+            ...(bestTemplate.defaultCameraAdjust || {}),
+            ...(adjustOverrideMm !== undefined
+              ? { focalLengthMm: adjustOverrideMm }
+              : {}),
+          }
+        : undefined;
 
     const cwInfo = selectBalancedCameraWork(
       bestTemplate,
@@ -720,7 +863,8 @@ export function generateShotsForPattern(
       usedCameraWorkCounts,
       finalIncludesPerson,
       input.emotions,
-      patternKey
+      patternKey,
+      input.cameraLenses
     );
 
     usedCameraWorkCounts[cwInfo.id] =
@@ -738,9 +882,19 @@ export function generateShotsForPattern(
       assignedSpot = activeSpots[spotIdx];
     }
 
-    const shortTitle = assignedSpot
+    const baseShortTitle = assignedSpot
       ? `${assignedSpot.name}：${bestTemplate.shortTitle.replace(/^【.*?】/, '')}`
       : bestTemplate.shortTitle;
+    const shortTitle = sanitizeFocalMentionsForLenses(
+      baseShortTitle,
+      effectiveMm,
+      input.cameraLenses
+    );
+    const sanitizedText = sanitizeFocalMentionsForLenses(
+      bestTemplate.text,
+      effectiveMm,
+      input.cameraLenses
+    );
 
     const isEssential =
       isFirstShot || isPreClimaxHold || isClimaxFirstShot || isLastShot;
@@ -751,11 +905,11 @@ export function generateShotsForPattern(
       section: role,
       durationSec: seg.durationSec,
       shortTitle,
-      text: bestTemplate.text,
+      text: sanitizedText,
       shotSize: finalShotSize,
       focalLength,
       orientation: finalOrientation,
-      angle: bestTemplate.angle,
+      angle: finalAngle,
       compositionRule: bestTemplate.compositionRule,
       cameraWorkId: cwInfo.id,
       cameraWorkName: cwInfo.name,
@@ -771,9 +925,7 @@ export function generateShotsForPattern(
       personCount: bestTemplate.personCount,
       focusTarget: bestTemplate.focusTarget,
       hasLandmarkBackdrop: bestTemplate.hasLandmarkBackdrop,
-      cameraAdjust: bestTemplate.defaultCameraAdjust
-        ? { ...bestTemplate.defaultCameraAdjust }
-        : undefined,
+      cameraAdjust: mergedCameraAdjust,
       spotName: assignedSpot?.name,
       spotTime: assignedSpot?.arrivalTime,
       energyLevel: seg.energyLevel,
@@ -843,7 +995,8 @@ export function generateAllPatterns(
 export function applyMotionIntensityToShots(
   shots: PlannedShot[],
   intensity: MotionIntensity,
-  subject?: string
+  subject?: string,
+  cameraLenses?: CameraLensSpec[]
 ): PlannedShot[] {
   const ratioMap: Record<MotionIntensity, number> = {
     low: 0.28,
@@ -877,7 +1030,10 @@ export function applyMotionIntensityToShots(
       prevCwId,
       intensity,
       usedCounts,
-      isPersonShot
+      isPersonShot,
+      [],
+      undefined,
+      cameraLenses
     );
 
     usedCounts[cwInfo.id] = (usedCounts[cwInfo.id] || 0) + 1;
@@ -907,6 +1063,8 @@ export function regenerateProjectFromAudio(
     locationTags: project.locationTags,
     subject: project.subject,
     personCount: project.personCount,
+    cameraLenses: project.cameraLenses,
+    timeOfDay: project.timeOfDay,
     songTitle: project.songTitle || audio.fileName.replace(/\.[^.]+$/, ''),
     durationSec: audio.durationSec,
     audioTrimStartSec: audio.trimStartSec,
@@ -1007,10 +1165,28 @@ export function getNextSwapShot(
   allCurrentShots: PlannedShot[],
   project: Pick<
     Project,
-    'locationTags' | 'subject' | 'emotions' | 'tone' | 'emotionCurve' | 'personCount'
+    | 'locationTags'
+    | 'subject'
+    | 'emotions'
+    | 'tone'
+    | 'emotionCurve'
+    | 'personCount'
+    | 'cameraLenses'
   >
 ): PlannedShot {
+  const otherShots = allCurrentShots.filter((s) => s.id !== currentShot.id);
   const usedIds = new Set(allCurrentShots.map((s) => s.templateId));
+  const usedWorkCounts: Record<string, number> = {};
+  let dutchCount = 0;
+  for (const s of otherShots) {
+    usedWorkCounts[s.cameraWorkId] = (usedWorkCounts[s.cameraWorkId] || 0) + 1;
+    if (s.angle === 'dutch-angle') dutchCount++;
+  }
+  const avoidDutchForEmotion =
+    project.emotions.includes('ロマンチック') ||
+    project.emotions.includes('きらきら');
+  const allowZoom = hasZoomCapability(project.cameraLenses);
+
   const currentIdx = allCurrentShots.findIndex((s) => s.id === currentShot.id);
   const prevNeighbor = currentIdx > 0 ? allCurrentShots[currentIdx - 1] : null;
   const nextNeighbor =
@@ -1051,6 +1227,22 @@ export function getNextSwapShot(
     if (nextNeighbor && cand.shotSize === nextNeighbor.shotSize) score -= 25;
 
     if (cand.angle !== currentShot.angle) score += 8;
+    if (
+      cand.angle === 'dutch-angle' &&
+      (avoidDutchForEmotion || dutchCount >= 1)
+    ) {
+      score -= 500;
+    }
+
+    const candWork = getCameraWorkById(cand.cameraWorkId);
+    if (candWork.specialOnly) score -= 500;
+    if (!allowZoom && ZOOM_CAMERA_WORKS.has(candWork.id)) score -= 250;
+    if (
+      typeof candWork.maxPerPlan === 'number' &&
+      (usedWorkCounts[candWork.id] || 0) >= candWork.maxPerPlan
+    ) {
+      score -= 300;
+    }
 
     if (
       cand.locations.includes('汎用') ||
@@ -1061,6 +1253,18 @@ export function getNextSwapShot(
     if (cand.subjects.includes(project.subject)) score += 4;
     if (project.personCount === 2 && cand.personCount === 2) score += 12;
     else if (project.personCount === 1 && cand.personCount === 2) score -= 15;
+    if (project.cameraLenses && project.cameraLenses.length > 0) {
+      if (
+        isFocalMmCoveredByLenses(
+          getDefaultFocalMm(cand.defaultFocalLength),
+          project.cameraLenses
+        )
+      ) {
+        score += 18;
+      } else {
+        score -= 18;
+      }
+    }
     score += Math.random() * 3;
 
     if (score > bestScore) {
@@ -1071,21 +1275,72 @@ export function getNextSwapShot(
 
   recordSwapFeedback(currentShot.templateId, bestCand.id);
 
-  const cw = getCameraWorkById(bestCand.cameraWorkId);
-  const focalLength =
+  let cw = getCameraWorkById(bestCand.cameraWorkId);
+  if (
+    cw.specialOnly ||
+    (!allowZoom && ZOOM_CAMERA_WORKS.has(cw.id)) ||
+    (typeof cw.maxPerPlan === 'number' &&
+      (usedWorkCounts[cw.id] || 0) >= cw.maxPerPlan)
+  ) {
+    const fallbackId =
+      currentShot.section === 'outro'
+        ? 'dolly-back'
+        : currentShot.section === 'peak'
+          ? 'dolly-in'
+          : 'fix';
+    cw = getCameraWorkById(fallbackId);
+  }
+  const swapAngle: CameraAngleType =
+    bestCand.angle === 'dutch-angle' && (avoidDutchForEmotion || dutchCount >= 1)
+      ? 'eye-level'
+      : bestCand.angle;
+
+  const rawFocalLength =
     bestCand.defaultFocalLength || getDefaultFocalForShotSize(bestCand.shotSize);
+  const snappedFocal = snapFocalForLenses(rawFocalLength, project.cameraLenses);
+  const focalLength = snappedFocal.focalLength;
+  const effectiveMm = snappedFocal.exactMm ?? getDefaultFocalMm(focalLength);
+  const adjustOverrideMm =
+    snappedFocal.exactMm !== undefined
+      ? snappedFocal.exactMm
+      : bestCand.defaultCameraAdjust?.focalLengthMm !== undefined &&
+          !isFocalMmCoveredByLenses(
+            bestCand.defaultCameraAdjust.focalLengthMm,
+            project.cameraLenses
+          )
+        ? effectiveMm
+        : undefined;
+  const mergedCameraAdjust =
+    bestCand.defaultCameraAdjust || adjustOverrideMm !== undefined
+      ? {
+          ...(bestCand.defaultCameraAdjust || {}),
+          ...(adjustOverrideMm !== undefined
+            ? { focalLengthMm: adjustOverrideMm }
+            : {}),
+        }
+      : undefined;
+
+  const baseShortTitle = currentShot.spotName
+    ? `${currentShot.spotName}：${bestCand.shortTitle.replace(/^【.*?】/, '')}`
+    : bestCand.shortTitle;
 
   return {
     ...currentShot,
     templateId: bestCand.id,
-    shortTitle: currentShot.spotName
-      ? `${currentShot.spotName}：${bestCand.shortTitle.replace(/^【.*?】/, '')}`
-      : bestCand.shortTitle,
-    text: bestCand.text,
+    shortTitle: sanitizeFocalMentionsForLenses(
+      baseShortTitle,
+      effectiveMm,
+      project.cameraLenses
+    ),
+    text: sanitizeFocalMentionsForLenses(
+      bestCand.text,
+      effectiveMm,
+      project.cameraLenses
+    ),
     shotSize: bestCand.shotSize,
     focalLength,
     orientation: bestCand.orientation,
-    angle: bestCand.angle,
+    angle: swapAngle,
     compositionRule: bestCand.compositionRule,
     cameraWorkId: cw.id,
     cameraWorkName: cw.name,
@@ -1098,9 +1353,7 @@ export function getNextSwapShot(
     personCount: bestCand.personCount,
     focusTarget: bestCand.focusTarget,
     hasLandmarkBackdrop: bestCand.hasLandmarkBackdrop,
-    cameraAdjust: bestCand.defaultCameraAdjust
-      ? { ...bestCand.defaultCameraAdjust }
-      : undefined,
+    cameraAdjust: mergedCameraAdjust,
   };
 }
 

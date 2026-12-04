@@ -27,13 +27,37 @@ import {
   PersonCountMode,
   PlannedShot,
   StageSceneType,
+  TimeOfDay,
 } from '../types';
+import {
+  LOCATION_BACKDROP_LABELS,
+  LocationBackdropType,
+  MannequinRig,
+  STUDIO_PALETTES,
+  StudioPalette,
+  TIME_OF_DAY_OPTIONS,
+  applyMannequinAnimation,
+  createCinemaCameraRig,
+  createProceduralSurfaceTexture,
+  createSkyGradientTexture,
+  createStudioEnvMap,
+  createTrajectoryTube,
+  disposeObject3D,
+  getTimeOfDayLighting,
+  populateStageProps,
+  resolveLocationBackdrop,
+  resolveTimeOfDay,
+} from '../utils/studio3dScene';
 
 interface CameraWorkStudio3DProps {
   shot: PlannedShot;
   aspectRatio: AspectRatio;
   subject?: string;
   projectPersonCount?: PersonCountMode;
+  locationTags?: string[];
+  timeOfDay?: TimeOfDay;
+  onChangeTimeOfDay?: (t: TimeOfDay) => void;
+  theme?: 'light' | 'dark';
   /** タイムライン全体の再生中に渡される、現在のカット内の進行度 (0.0〜1.0) */
   externalProgress?: number | null;
   isExternalPlaying?: boolean;
@@ -56,7 +80,7 @@ interface PoseEval {
  * 開発室RIN（構図・向き・アングル・サイズ）× タムロン（カメラワーク）を3D座標へ変換する
  * マネキンの正面は +Z 方向、背中は -Z 方向、真横は +X 方向
  */
-function evaluateCameraWorkPose(
+export function evaluateCameraWorkPose(
   shot: PlannedShot,
   stageType: StageSceneType,
   p: number,
@@ -141,14 +165,22 @@ function evaluateCameraWorkPose(
   switch (orientation) {
     case 'landscape-only': {
       // 人物なしの風景・水平線・山並みを正面奥へ広く収める
-      baseAzimuth = 0.12;
-      lookAt.set(-0.3, targetY + 0.35, -3.2);
+      baseAzimuth = 0.08;
+      lookAt.set(
+        -0.2,
+        angle === 'high-angle' ? 1.15 : Math.max(targetY + 0.25, 1.48),
+        -3.6
+      );
       break;
     }
     case 'architecture-space': {
       // 並木道・アーチ・教会など建物の消失点（-Z）へ正対させる
       baseAzimuth = 0.0;
-      lookAt.set(0, targetY + 0.25, -3.6);
+      lookAt.set(
+        0,
+        angle === 'high-angle' ? 1.15 : Math.max(targetY + 0.25, 1.48),
+        -3.6
+      );
       break;
     }
     case 'nature-detail': {
@@ -157,19 +189,22 @@ function evaluateCameraWorkPose(
         lookAt.set(0.05, 0.96, 0.16);
         camY = 1.08;
         dist = Math.max(1.05, dist * 0.72);
-      } else if (stageType === 'street') {
-        baseAzimuth = 0.25;
-        lookAt.set(-1.25, 1.45, -1.6);
       } else {
-        baseAzimuth = 0.28;
-        lookAt.set(-0.55, angle === 'high-angle' ? 0.35 : 0.72, -0.5);
+        // 手前の花・植物ディテールを左前ボケに置き、奥の景色/人物へ視線を抜く
+        baseAzimuth = 0.14;
+        camY = angle === 'high-angle' ? 1.55 : 1.24;
+        dist = THREE.MathUtils.clamp(dist, 1.35, 2.35);
+        lookAt.set(-0.08, angle === 'high-angle' ? 1.05 : 1.28, -1.2);
       }
       break;
     }
     case 'foreground-reveal': {
       // 左手前の木・柱を前ボケにかすめながら奥の景色へ視線を抜く
-      baseAzimuth = -0.32;
-      lookAt.set(0.25, targetY + 0.15, -2.8);
+      baseAzimuth = -0.22;
+      if (angle !== 'low-angle' && angle !== 'high-angle') {
+        camY = 1.32;
+      }
+      lookAt.set(0.18, Math.max(1.32, targetY + 0.12), -2.8);
       break;
     }
     case 'from-behind': {
@@ -275,7 +310,95 @@ function evaluateCameraWorkPose(
     Math.cos(baseAzimuth) * dist
   );
 
-  // 4. カメラワークによる時間変化の適用
+  // 4. 尺（durationSec）・レンズ画角（FOV）・ショットサイズに基づく物理ベースの移動上限制御
+  const durationSec = Math.max(1.5, shot.durationSec || 3.0);
+  const motionProfiles: Record<
+    PlannedShot['shotSize'],
+    {
+      maxLinearSpeed: number;
+      maxVerticalSpeed: number;
+      maxPanDegPerSec: number;
+      maxTiltDegPerSec: number;
+      maxFrameRatio: number;
+    }
+  > = {
+    超寄り: {
+      maxLinearSpeed: 0.28,
+      maxVerticalSpeed: 0.24,
+      maxPanDegPerSec: 8,
+      maxTiltDegPerSec: 7,
+      maxFrameRatio: 0.75,
+    },
+    寄り: {
+      maxLinearSpeed: 0.48,
+      maxVerticalSpeed: 0.35,
+      maxPanDegPerSec: 11,
+      maxTiltDegPerSec: 10,
+      maxFrameRatio: 0.9,
+    },
+    ミドル: {
+      maxLinearSpeed: 0.85,
+      maxVerticalSpeed: 0.48,
+      maxPanDegPerSec: 15,
+      maxTiltDegPerSec: 13,
+      maxFrameRatio: 1.15,
+    },
+    引き: {
+      maxLinearSpeed: 1.35,
+      maxVerticalSpeed: 0.58,
+      maxPanDegPerSec: 18,
+      maxTiltDegPerSec: 15,
+      maxFrameRatio: 1.35,
+    },
+    超引き: {
+      maxLinearSpeed: 1.6,
+      maxVerticalSpeed: 0.65,
+      maxPanDegPerSec: 20,
+      maxTiltDegPerSec: 16,
+      maxFrameRatio: 1.45,
+    },
+  };
+  const motionProfile = motionProfiles[shotSize];
+
+  const baseLookAt = lookAt.clone();
+  const toTargetInit = baseLookAt.clone().sub(camPos);
+  const targetDist = Math.max(0.6, toTargetInit.length());
+  const forwardUnit = toTargetInit.clone().normalize();
+  const rightUnit = new THREE.Vector3().crossVectors(
+    forwardUnit,
+    new THREE.Vector3(0, 1, 0)
+  );
+  if (rightUnit.lengthSq() < 1e-4) {
+    rightUnit.set(1, 0, 0);
+  } else {
+    rightUnit.normalize();
+  }
+
+  const visibleHeight =
+    2 * targetDist * Math.tan(THREE.MathUtils.degToRad(fov / 2));
+  const visibleWidth = visibleHeight * 1.35;
+  const maxLinearTravel = motionProfile.maxLinearSpeed * durationSec;
+  const maxVerticalTravel = motionProfile.maxVerticalSpeed * durationSec;
+  const maxPanRad = Math.min(
+    Math.PI * 0.36,
+    THREE.MathUtils.degToRad(motionProfile.maxPanDegPerSec * durationSec)
+  );
+  const maxTiltRad = Math.min(
+    Math.PI * 0.34,
+    THREE.MathUtils.degToRad(motionProfile.maxTiltDegPerSec * durationSec)
+  );
+  const panSpan = Math.min(
+    3.0,
+    targetDist * Math.tan(maxPanRad),
+    visibleWidth * motionProfile.maxFrameRatio
+  );
+  const tiltSpan = Math.min(
+    2.8,
+    targetDist * Math.tan(maxTiltRad),
+    visibleHeight * motionProfile.maxFrameRatio
+  );
+
+  // 5. カメラワークによる時間変化の適用
   switch (cameraWorkId) {
     case 'fix': {
       const breath = Math.sin(p * Math.PI * 2) * 0.007;
@@ -289,32 +412,33 @@ function evaluateCameraWorkPose(
     }
     case 'frame-in-out': {
       // カメラは完全固定で、被写体（マネキン）が画面を歩いて通過する！
-      actorWalkZ = THREE.MathUtils.lerp(-1.1, 1.2, p);
+      const walkSpan = Math.min(2.3, 0.95 * durationSec);
+      actorWalkZ = THREE.MathUtils.lerp(-walkSpan * 0.48, walkSpan * 0.52, p);
       break;
     }
     case 'dolly-in': {
-      const toTarget = lookAt.clone().sub(camPos);
-      const curDist = toTarget.length();
-      const forward = toTarget.normalize();
-      const maxSafeTravel = Math.max(0, curDist - 0.85);
-      const rawTravel = Math.min(dist * 0.45, 1.35);
+      const maxSafeTravel = Math.max(0, targetDist - 0.85);
+      const rawTravel = Math.min(dist * 0.42, 1.45, maxLinearTravel);
       const step = Math.min(
         maxSafeTravel,
-        THREE.MathUtils.lerp(-rawTravel * 0.3, rawTravel * 0.65, ease)
+        THREE.MathUtils.lerp(-rawTravel * 0.35, rawTravel * 0.65, ease)
       );
-      camPos.addScaledVector(forward, step);
+      camPos.addScaledVector(forwardUnit, step);
       break;
     }
     case 'dolly-back': {
-      const forward = lookAt.clone().sub(camPos).normalize();
-      const travel = Math.min(dist * 0.5, 1.45);
-      const step = THREE.MathUtils.lerp(travel * 0.5, -travel * 0.65, ease);
-      camPos.addScaledVector(forward, step);
+      const rawTravel = Math.min(dist * 0.45, 1.65, maxLinearTravel);
+      const maxSafeStart = Math.max(0, targetDist - 0.85);
+      const startStep = Math.min(maxSafeStart, rawTravel * 0.45);
+      const endStep = startStep - rawTravel;
+      const step = THREE.MathUtils.lerp(startStep, endStep, ease);
+      camPos.addScaledVector(forwardUnit, step);
       break;
     }
     case 'tracking-side': {
       // 真横を並走移動
-      const shiftZ = THREE.MathUtils.lerp(-0.9, 0.9, ease);
+      const travel = Math.min(2.2, maxLinearTravel);
+      const shiftZ = THREE.MathUtils.lerp(-travel * 0.5, travel * 0.5, ease);
       actorWalkZ = shiftZ;
       camPos.z += shiftZ;
       lookAt.z += shiftZ;
@@ -322,86 +446,144 @@ function evaluateCameraWorkPose(
     }
     case 'tracking-behind': {
       // 背後から一定距離で追従
-      const shiftZ = THREE.MathUtils.lerp(-0.8, 0.8, ease);
+      const travel = Math.min(2.0, maxLinearTravel);
+      const shiftZ = THREE.MathUtils.lerp(-travel * 0.5, travel * 0.5, ease);
       actorWalkZ = shiftZ;
       camPos.z += shiftZ;
       lookAt.z += shiftZ;
       break;
     }
     case 'pan-slow': {
-      const panOffset = THREE.MathUtils.lerp(-1.25, 1.25, ease);
-      lookAt.x += panOffset;
+      const panOffset = THREE.MathUtils.lerp(-panSpan * 0.5, panSpan * 0.5, ease);
+      lookAt.addScaledVector(rightUnit, panOffset);
       break;
     }
     case 'tilt-up': {
-      lookAt.y = THREE.MathUtils.lerp(0.2, targetY + 0.95, ease);
+      const startY = Math.max(0.15, baseLookAt.y - tiltSpan * 0.35);
+      lookAt.y = THREE.MathUtils.lerp(startY, startY + tiltSpan, ease);
       break;
     }
     case 'tilt-down': {
-      lookAt.y = THREE.MathUtils.lerp(targetY + 0.95, targetY - 0.15, ease);
+      const endY = Math.max(0.15, baseLookAt.y - tiltSpan * 0.35);
+      lookAt.y = THREE.MathUtils.lerp(endY + tiltSpan, endY, ease);
       break;
     }
     case 'crane-rise': {
-      // しゃがみ位置から立ち上がりながら見上げる
-      camPos.y = THREE.MathUtils.lerp(0.35, 1.65, ease);
-      lookAt.y = THREE.MathUtils.lerp(0.9, 1.65, ease);
+      // しゃがみ気味の高さから立ち上がりながら見上げる（FOV・尺に応じて自然に制限）
+      const riseSpan = Math.min(
+        1.3,
+        maxVerticalTravel,
+        Math.max(0.35, visibleHeight * 0.95)
+      );
+      const startCamY = Math.max(0.28, camY - riseSpan * 0.65);
+      camPos.y = THREE.MathUtils.lerp(startCamY, startCamY + riseSpan, ease);
+      const lookRise = Math.min(riseSpan * 0.65, visibleHeight * 0.65);
+      lookAt.y = THREE.MathUtils.lerp(
+        Math.max(0.2, baseLookAt.y - lookRise * 0.45),
+        baseLookAt.y + lookRise * 0.55,
+        ease
+      );
       break;
     }
     case 'arc-circle': {
-      const arcAz = baseAzimuth + THREE.MathUtils.lerp(-0.68, 0.68, ease);
+      const totalArcAngle = Math.min(
+        1.36,
+        maxLinearTravel / Math.max(0.8, dist)
+      );
+      const arcAz =
+        baseAzimuth +
+        THREE.MathUtils.lerp(-totalArcAngle * 0.5, totalArcAngle * 0.5, ease);
       camPos.set(Math.sin(arcAz) * dist, camY, Math.cos(arcAz) * dist);
       break;
     }
     case 'truck-slide': {
       // 視線に対して真横へスライドし、前ボケとの視差(パララックス)を作る
-      const forward = lookAt.clone().sub(camPos).normalize();
-      const right = new THREE.Vector3()
-        .crossVectors(forward, new THREE.Vector3(0, 1, 0))
-        .normalize();
-      const slide = THREE.MathUtils.lerp(-1.25, 1.25, ease);
-      camPos.addScaledVector(right, slide);
-      lookAt.addScaledVector(right, slide * 0.28);
+      const slideSpan = Math.min(
+        2.5,
+        maxLinearTravel,
+        Math.max(0.6, visibleWidth * 1.15)
+      );
+      const slide = THREE.MathUtils.lerp(-slideSpan * 0.5, slideSpan * 0.5, ease);
+      camPos.addScaledVector(rightUnit, slide);
+      lookAt.addScaledVector(rightUnit, slide * 0.28);
       break;
     }
     case 'dolly-tilt-up': {
-      // 前進しながら空や建物の上部へ見上げる
-      const toTarget = lookAt.clone().sub(camPos);
-      const curDist = toTarget.length();
-      const forward = toTarget.normalize();
-      const maxSafeTravel = Math.max(0, curDist - 0.85);
-      const rawTravel = Math.min(dist * 0.45, 1.3);
+      // 前進しながら空や建物・被写体の上部へ自然に見上げる
+      const maxSafeTravel = Math.max(0, targetDist - 0.85);
+      const rawTravel = Math.min(dist * 0.38, 1.3, maxLinearTravel * 0.85);
       const step = Math.min(
         maxSafeTravel,
-        THREE.MathUtils.lerp(-rawTravel * 0.3, rawTravel * 0.65, ease)
+        THREE.MathUtils.lerp(-rawTravel * 0.35, rawTravel * 0.65, ease)
       );
-      camPos.addScaledVector(forward, step);
-      lookAt.y = THREE.MathUtils.lerp(0.45, targetY + 1.15, ease);
+      camPos.addScaledVector(forwardUnit, step);
+      const compoundTiltSpan = tiltSpan * 0.9;
+      const startY = Math.max(0.18, baseLookAt.y - compoundTiltSpan * 0.35);
+      lookAt.y = THREE.MathUtils.lerp(startY, startY + compoundTiltSpan, ease);
       break;
     }
     case 'zoom-in': {
       // 立ち位置は動かさず画角だけゆっくり狭めて寄る
-      const startFov = Math.min(72, fov * 1.32);
-      const endFov = Math.max(14, fov * 0.65);
+      const zoomScale = THREE.MathUtils.clamp(durationSec / 3.0, 0.55, 1.15);
+      const startFov = Math.min(72, fov * (1 + 0.28 * zoomScale));
+      const endFov = Math.max(14, fov * (1 - 0.3 * zoomScale));
       fov = THREE.MathUtils.lerp(startFov, endFov, ease);
       break;
     }
     case 'zoom-out': {
       // 寄りの画角から立ち位置固定でゆっくり広げる
-      const startFov = Math.max(14, fov * 0.65);
-      const endFov = Math.min(75, fov * 1.35);
+      const zoomScale = THREE.MathUtils.clamp(durationSec / 3.0, 0.55, 1.15);
+      const startFov = Math.max(14, fov * (1 - 0.3 * zoomScale));
+      const endFov = Math.min(75, fov * (1 + 0.3 * zoomScale));
       fov = THREE.MathUtils.lerp(startFov, endFov, ease);
       break;
     }
     case 'pedestal-down': {
       // 目線の高さから低い位置へカメラを降ろす
-      camPos.y = THREE.MathUtils.lerp(1.78, 0.42, ease);
-      lookAt.y = THREE.MathUtils.lerp(1.45, 0.55, ease);
+      const dropSpan = Math.min(
+        1.3,
+        maxVerticalTravel,
+        Math.max(0.35, visibleHeight * 0.95)
+      );
+      const endCamY = Math.max(0.28, camY - dropSpan * 0.6);
+      camPos.y = THREE.MathUtils.lerp(endCamY + dropSpan, endCamY, ease);
+      const lookDrop = Math.min(dropSpan * 0.6, visibleHeight * 0.6);
+      lookAt.y = THREE.MathUtils.lerp(
+        baseLookAt.y + lookDrop * 0.45,
+        Math.max(0.2, baseLookAt.y - lookDrop * 0.55),
+        ease
+      );
       break;
     }
     case 'whip-pan': {
-      // 前半は落ち着いて構え、終盤35%で素早く横パン転換する
+      // 前半は落ち着いて構え、終盤35%で素早く横パン転換する（意図的な高速転換のため速度制限対象外）
       const whipT = p < 0.65 ? 0 : Math.pow((p - 0.65) / 0.35, 3);
-      lookAt.x += whipT * 3.2;
+      lookAt.addScaledVector(rightUnit, whipT * Math.max(2.2, visibleWidth * 1.8));
+      break;
+    }
+    case 'handheld': {
+      // 自然な呼吸リズムの手持ち微細揺れ＋わずかな密着寄り
+      camPos.addScaledVector(rightUnit, Math.sin(p * Math.PI * 4) * 0.035);
+      camPos.y += Math.sin(p * Math.PI * 6 + 0.8) * 0.024;
+      rollRad += Math.sin(p * Math.PI * 5) * 0.018;
+      const handheldApproach = Math.min(
+        Math.max(0, targetDist - 0.85),
+        Math.min(0.24, maxLinearTravel * 0.3)
+      );
+      camPos.addScaledVector(forwardUnit, handheldApproach * ease);
+      break;
+    }
+    case 'dolly-zoom': {
+      // 後退しながら同時にズームインして被写体サイズ一定のまま背景圧縮を再現
+      const dzTravel = Math.min(dist * 0.55, 1.8, maxLinearTravel);
+      const backStep = THREE.MathUtils.lerp(0, dzTravel, ease);
+      camPos.addScaledVector(forwardUnit, -backStep);
+      const curDist = Math.max(0.85, baseLookAt.distanceTo(camPos));
+      fov = THREE.MathUtils.clamp(
+        THREE.MathUtils.radToDeg(2 * Math.atan(visibleHeight / (2 * curDist))),
+        14,
+        72
+      );
       break;
     }
     default:
@@ -425,515 +607,15 @@ function evaluateCameraWorkPose(
   };
 }
 
-function createArticulatedMannequin(opacity = 1.0, scale = 1.0): {
-  root: THREE.Group;
-  headGroup: THREE.Group;
-} {
-  const root = new THREE.Group();
-
-  const bodyMat = new THREE.MeshStandardMaterial({
-    color: 0xdcdde2,
-    roughness: 0.42,
-    metalness: 0.08,
-    transparent: opacity < 1,
-    opacity,
-  });
-
-  const jointMat = new THREE.MeshStandardMaterial({
-    color: 0x3f434e,
-    roughness: 0.5,
-    metalness: 0.2,
-    transparent: opacity < 1,
-    opacity,
-  });
-
-  const visorMat = new THREE.MeshStandardMaterial({
-    color: 0xf59e0b,
-    roughness: 0.25,
-    metalness: 0.4,
-  });
-
-  // 首から上を回転可能にするグループ（振り返りショット対応）
-  const headGroup = new THREE.Group();
-  headGroup.position.set(0, 1.5, 0);
-
-  const head = new THREE.Mesh(new THREE.SphereGeometry(0.115, 20, 16), bodyMat);
-  head.scale.set(0.92, 1.12, 0.98);
-  head.position.set(0, 0.12, 0);
-  headGroup.add(head);
-
-  // 正面（+Z方向）が一目でわかるアンバーバイザー
-  const visor = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.05, 0.06), visorMat);
-  visor.position.set(0, 0.13, 0.09);
-  headGroup.add(visor);
-
-  root.add(headGroup);
-
-  const neck = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.045, 0.05, 0.09, 12),
-    jointMat
-  );
-  neck.position.set(0, 1.49, 0);
-  root.add(neck);
-
-  const chest = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.17, 0.13, 0.34, 16),
-    bodyMat
-  );
-  chest.scale.set(1.15, 1, 0.72);
-  chest.position.set(0, 1.28, 0);
-  root.add(chest);
-
-  const chestPlate = new THREE.Mesh(
-    new THREE.BoxGeometry(0.18, 0.14, 0.03),
-    jointMat
-  );
-  chestPlate.position.set(0, 1.31, 0.11);
-  root.add(chestPlate);
-
-  const abdomen = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.12, 0.13, 0.18, 14),
-    jointMat
-  );
-  abdomen.scale.set(1.05, 1, 0.68);
-  abdomen.position.set(0, 1.04, 0);
-  root.add(abdomen);
-
-  const pelvis = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.135, 0.12, 0.16, 16),
-    bodyMat
-  );
-  pelvis.scale.set(1.1, 1, 0.75);
-  pelvis.position.set(0, 0.89, 0);
-  root.add(pelvis);
-
-  for (const side of [-1, 1]) {
-    const shoulder = new THREE.Mesh(
-      new THREE.SphereGeometry(0.058, 14, 14),
-      jointMat
-    );
-    shoulder.position.set(side * 0.23, 1.41, 0);
-    root.add(shoulder);
-
-    const upperArm = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.046, 0.038, 0.27, 12),
-      bodyMat
-    );
-    upperArm.position.set(side * 0.25, 1.25, -0.01);
-    upperArm.rotation.z = side * -0.08;
-    root.add(upperArm);
-
-    const elbow = new THREE.Mesh(
-      new THREE.SphereGeometry(0.042, 12, 12),
-      jointMat
-    );
-    elbow.position.set(side * 0.26, 1.1, -0.01);
-    root.add(elbow);
-
-    const foreArm = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.036, 0.03, 0.25, 12),
-      bodyMat
-    );
-    foreArm.position.set(side * 0.26, 0.95, 0.02);
-    foreArm.rotation.x = 0.12;
-    root.add(foreArm);
-
-    const hip = new THREE.Mesh(
-      new THREE.SphereGeometry(0.055, 12, 12),
-      jointMat
-    );
-    hip.position.set(side * 0.1, 0.81, 0);
-    root.add(hip);
-
-    const thigh = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.068, 0.052, 0.38, 14),
-      bodyMat
-    );
-    thigh.position.set(side * 0.1, 0.61, 0);
-    root.add(thigh);
-
-    const knee = new THREE.Mesh(
-      new THREE.SphereGeometry(0.05, 12, 12),
-      jointMat
-    );
-    knee.position.set(side * 0.1, 0.41, 0.01);
-    root.add(knee);
-
-    const shin = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.048, 0.036, 0.37, 14),
-      bodyMat
-    );
-    shin.position.set(side * 0.1, 0.21, 0);
-    root.add(shin);
-
-    const foot = new THREE.Mesh(
-      new THREE.BoxGeometry(0.08, 0.05, 0.18),
-      jointMat
-    );
-    foot.position.set(side * 0.1, 0.025, 0.04);
-    root.add(foot);
-  }
-
-  // 足元の正面方向コーン矢印（+Z方向＝正面がどこか俯瞰で一目でわかる）
-  const dirCone = new THREE.Mesh(
-    new THREE.ConeGeometry(0.08, 0.22, 12),
-    new THREE.MeshBasicMaterial({ color: 0x38bdf8 })
-  );
-  dirCone.rotation.x = Math.PI / 2;
-  dirCone.position.set(0, 0.02, 0.42);
-  root.add(dirCone);
-
-  root.scale.setScalar(scale);
-  return { root, headGroup };
-}
-
-function populateStageProps(
-  stageGroup: THREE.Group,
-  stageType: StageSceneType,
-  options: {
-    showPerson: boolean;
-    showSubActor: boolean;
-    isTwoPerson: boolean;
-    hasLandmark: boolean;
-    isSilhouetteForeground: boolean;
-    faceBackdrop: boolean;
-    isHoldingHands: boolean;
-  }
-): {
-  mainActor: THREE.Group | null;
-  partnerActor: THREE.Group | null;
-  mainHead: THREE.Group | null;
-  baseActorZ: number;
-} {
-  while (stageGroup.children.length > 0) {
-    stageGroup.remove(stageGroup.children[0]);
-  }
-
-  const propMat = new THREE.MeshStandardMaterial({
-    color: 0x2f333d,
-    roughness: 0.75,
-    metalness: 0.1,
-  });
-  const lightPropMat = new THREE.MeshStandardMaterial({
-    color: 0x6b7280,
-    roughness: 0.55,
-    metalness: 0.1,
-  });
-  const foliageMat = new THREE.MeshStandardMaterial({
-    color: 0x2c4438,
-    roughness: 0.82,
-    metalness: 0.05,
-  });
-  const warmAccentMat = new THREE.MeshBasicMaterial({
-    color: 0xfbbf24,
-  });
-
-  let mainActor: THREE.Group | null = null;
-  let partnerActor: THREE.Group | null = null;
-  let mainHead: THREE.Group | null = null;
-  const baseActorZ = options.hasLandmark && options.showPerson ? 0.25 : 0;
-
-  if (options.showPerson) {
-    const actorOpacity = options.isSilhouetteForeground ? 0.88 : 1.0;
-    const actor = createArticulatedMannequin(actorOpacity, 1.0);
-    mainActor = actor.root;
-    mainHead = actor.headGroup;
-
-    if (options.isTwoPerson) {
-      const gapX = options.isHoldingHands ? 0.27 : 0.34;
-      mainActor.position.set(-gapX, 0, baseActorZ);
-      const partner = createArticulatedMannequin(actorOpacity, 0.94);
-      partnerActor = partner.root;
-      partnerActor.position.set(gapX, 0, baseActorZ);
-      if (options.faceBackdrop) {
-        mainActor.rotation.y = Math.PI;
-        partnerActor.rotation.y = Math.PI;
-      }
-      stageGroup.add(partnerActor);
-
-      // 繋ぐ手元ショット時は2人の間の手元に繋ぎ手ジョイントを添える
-      if (options.isHoldingHands) {
-        const handBridge = new THREE.Mesh(
-          new THREE.CylinderGeometry(0.032, 0.032, 0.18, 10),
-          lightPropMat
-        );
-        handBridge.rotation.z = Math.PI / 2;
-        handBridge.position.set(0, 0.86, baseActorZ + 0.02);
-        stageGroup.add(handBridge);
-
-        const handKnot = new THREE.Mesh(
-          new THREE.SphereGeometry(0.048, 12, 12),
-          warmAccentMat
-        );
-        handKnot.position.set(0, 0.86, baseActorZ + 0.02);
-        stageGroup.add(handKnot);
-      }
-    } else if (options.faceBackdrop) {
-      mainActor.position.set(options.hasLandmark ? 0.2 : 0, 0, baseActorZ);
-      mainActor.rotation.y = Math.PI;
-    }
-
-    stageGroup.add(mainActor);
-  }
-
-  if (options.hasLandmark) {
-    const landmarkGroup = new THREE.Group();
-    const landmarkX = options.isTwoPerson ? 0.55 : options.showPerson ? -0.35 : 0;
-    landmarkGroup.position.set(landmarkX, 0, -4.6);
-
-    const towerBody = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.1, 0.62, 4.4, 8),
-      propMat
-    );
-    towerBody.position.y = 2.2;
-    landmarkGroup.add(towerBody);
-
-    for (const ring of [
-      { y: 1.35, r: 0.46 },
-      { y: 2.35, r: 0.34 },
-      { y: 3.3, r: 0.22 },
-    ]) {
-      const glowRing = new THREE.Mesh(
-        new THREE.TorusGeometry(ring.r, 0.025, 8, 24),
-        warmAccentMat
-      );
-      glowRing.rotation.x = Math.PI / 2;
-      glowRing.position.y = ring.y;
-      landmarkGroup.add(glowRing);
-    }
-
-    const topStar = new THREE.Mesh(
-      new THREE.SphereGeometry(0.14, 14, 14),
-      warmAccentMat
-    );
-    topStar.position.y = 4.52;
-    landmarkGroup.add(topStar);
-
-    stageGroup.add(landmarkGroup);
-  }
-
-  if (stageType === 'person') {
-    if (options.showPerson && options.showSubActor && !options.isTwoPerson) {
-      const { root: subActor } = createArticulatedMannequin(0.48, 0.94);
-      subActor.position.set(-0.42, 0, 0.48);
-      subActor.rotation.y = 0.25;
-      stageGroup.add(subActor);
-    } else if (!options.showPerson) {
-      // 人物非表示時は木製ベンチ＋木立を配置して空ステージを避ける
-      const benchSeat = new THREE.Mesh(
-        new THREE.BoxGeometry(1.4, 0.08, 0.45),
-        lightPropMat
-      );
-      benchSeat.position.set(0, 0.48, -1.2);
-      stageGroup.add(benchSeat);
-
-      const benchBack = new THREE.Mesh(
-        new THREE.BoxGeometry(1.4, 0.42, 0.06),
-        lightPropMat
-      );
-      benchBack.position.set(0, 0.72, -1.4);
-      stageGroup.add(benchBack);
-
-      for (const side of [-1, 1]) {
-        const treeTrunk = new THREE.Mesh(
-          new THREE.CylinderGeometry(0.06, 0.08, 1.5, 10),
-          propMat
-        );
-        treeTrunk.position.set(side * 1.4, 0.75, -1.6);
-        stageGroup.add(treeTrunk);
-        const treeCrown = new THREE.Mesh(
-          new THREE.ConeGeometry(0.55, 1.6, 8),
-          foliageMat
-        );
-        treeCrown.position.set(side * 1.4, 1.85, -1.6);
-        stageGroup.add(treeCrown);
-      }
-    }
-  } else if (stageType === 'landscape') {
-    // 遠景の山並み（5峰）
-    const mountainCoords = [
-      { x: -4.2, z: -5.2, r: 2.3, h: 2.7, mat: propMat },
-      { x: -1.8, z: -5.8, r: 2.8, h: 3.6, mat: lightPropMat },
-      { x: 0.5, z: -5.4, r: 3.0, h: 3.1, mat: propMat },
-      { x: 2.9, z: -5.6, r: 2.5, h: 3.4, mat: lightPropMat },
-      { x: 4.8, z: -5.0, r: 2.1, h: 2.4, mat: propMat },
-    ];
-    for (const m of mountainCoords) {
-      const cone = new THREE.Mesh(new THREE.ConeGeometry(m.r, m.h, 6), m.mat);
-      cone.position.set(m.x, m.h / 2, m.z);
-      stageGroup.add(cone);
-    }
-
-    // 太陽・夕日グロー球
-    const sunOrb = new THREE.Mesh(
-      new THREE.SphereGeometry(0.32, 16, 16),
-      warmAccentMat
-    );
-    sunOrb.position.set(-1.6, 2.7, -6.2);
-    stageGroup.add(sunOrb);
-
-    // 湖面・水面プレート
-    const waterGeo = new THREE.PlaneGeometry(10, 4.2);
-    waterGeo.rotateX(-Math.PI / 2);
-    const waterMat = new THREE.MeshStandardMaterial({
-      color: 0x1f3448,
-      roughness: 0.25,
-      metalness: 0.35,
-      transparent: true,
-      opacity: 0.85,
-    });
-    const water = new THREE.Mesh(waterGeo, waterMat);
-    water.position.set(0, 0.012, -2.9);
-    stageGroup.add(water);
-
-    // 前ボケ・パララックス用の針葉樹シルエット（左右に余裕を持って配置）
-    const treePlacements = [
-      { x: -1.55, z: -0.5, s: 1.0 },
-      { x: -2.2, z: -2.0, s: 1.15 },
-      { x: 1.65, z: -0.7, s: 1.05 },
-      { x: 2.4, z: -2.2, s: 1.2 },
-    ];
-    for (const t of treePlacements) {
-      const trunk = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.05 * t.s, 0.08 * t.s, 1.3 * t.s, 8),
-        propMat
-      );
-      trunk.position.set(t.x, 0.65 * t.s, t.z);
-      stageGroup.add(trunk);
-
-      const foliage = new THREE.Mesh(
-        new THREE.ConeGeometry(0.45 * t.s, 1.75 * t.s, 8),
-        foliageMat
-      );
-      foliage.position.set(t.x, 1.65 * t.s, t.z);
-      stageGroup.add(foliage);
-    }
-
-    // 近景の岩・低木（crane-rise で遮蔽物越しのリビールが見える配置）
-    const bush1 = new THREE.Mesh(
-      new THREE.DodecahedronGeometry(0.32, 0),
-      foliageMat
-    );
-    bush1.position.set(0.65, 0.22, 0.4);
-    stageGroup.add(bush1);
-
-    const bush2 = new THREE.Mesh(
-      new THREE.DodecahedronGeometry(0.28, 0),
-      propMat
-    );
-    bush2.position.set(-0.55, 0.2, 0.55);
-    stageGroup.add(bush2);
-  } else if (stageType === 'street') {
-    const roadGeo = new THREE.PlaneGeometry(1.9, 12);
-    roadGeo.rotateX(-Math.PI / 2);
-    const roadMat = new THREE.MeshBasicMaterial({
-      color: 0x252830,
-      transparent: true,
-      opacity: 0.72,
-    });
-    const road = new THREE.Mesh(roadGeo, roadMat);
-    road.position.set(0, 0.002, -1.0);
-    stageGroup.add(road);
-
-    for (const z of [-3.2, -1.6, 0.0, 1.6]) {
-      for (const side of [-1, 1]) {
-        const pillar = new THREE.Mesh(
-          new THREE.CylinderGeometry(0.06, 0.08, 2.3, 10),
-          propMat
-        );
-        pillar.position.set(side * 1.5, 1.15, z);
-        stageGroup.add(pillar);
-
-        const canopy = new THREE.Mesh(
-          new THREE.SphereGeometry(0.42, 10, 10),
-          foliageMat
-        );
-        canopy.position.set(side * 1.5, 2.35, z);
-        stageGroup.add(canopy);
-      }
-    }
-
-    // 奥の消失点（教会・アーチ風ランドマーク）
-    const chapelBase = new THREE.Mesh(
-      new THREE.BoxGeometry(2.1, 1.7, 1.4),
-      propMat
-    );
-    chapelBase.position.set(0, 0.85, -4.4);
-    stageGroup.add(chapelBase);
-
-    const chapelRoof = new THREE.Mesh(
-      new THREE.ConeGeometry(1.65, 1.35, 4),
-      lightPropMat
-    );
-    chapelRoof.rotation.y = Math.PI / 4;
-    chapelRoof.position.set(0, 2.35, -4.4);
-    stageGroup.add(chapelRoof);
-
-    const chapelWindow = new THREE.Mesh(
-      new THREE.BoxGeometry(0.42, 0.75, 0.06),
-      warmAccentMat
-    );
-    chapelWindow.position.set(0, 1.05, -3.68);
-    stageGroup.add(chapelWindow);
-  } else if (stageType === 'table') {
-    if (mainActor && partnerActor) {
-      mainActor.position.set(-0.36, -0.25, -0.42);
-      partnerActor.position.set(0.36, -0.25, -0.42);
-    } else if (mainActor) {
-      mainActor.position.set(0, -0.25, -0.45);
-    }
-    const tableTop = new THREE.Mesh(
-      new THREE.BoxGeometry(1.25, 0.05, 0.78),
-      lightPropMat
-    );
-    tableTop.position.set(0, 0.88, 0.15);
-    stageGroup.add(tableTop);
-
-    const tableLeg = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.06, 0.06, 0.88, 12),
-      propMat
-    );
-    tableLeg.position.set(0, 0.44, 0.15);
-    stageGroup.add(tableLeg);
-
-    const cup = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.07, 0.055, 0.16, 16),
-      new THREE.MeshStandardMaterial({ color: 0xf59e0b, roughness: 0.3 })
-    );
-    cup.position.set(-0.1, 0.98, 0.18);
-    stageGroup.add(cup);
-
-    const itemBox = new THREE.Mesh(
-      new THREE.BoxGeometry(0.18, 0.12, 0.12),
-      new THREE.MeshStandardMaterial({ color: 0xe4e4e7, roughness: 0.35 })
-    );
-    itemBox.position.set(0.14, 0.96, 0.15);
-    itemBox.rotation.y = -0.35;
-    stageGroup.add(itemBox);
-
-    // サイドの温かい窓光プレート
-    const windowGlow = new THREE.Mesh(
-      new THREE.PlaneGeometry(0.9, 1.1),
-      new THREE.MeshBasicMaterial({
-        color: 0xfde68a,
-        transparent: true,
-        opacity: 0.25,
-        side: THREE.DoubleSide,
-      })
-    );
-    windowGlow.position.set(-1.8, 1.4, -1.2);
-    windowGlow.rotation.y = 0.6;
-    stageGroup.add(windowGlow);
-  }
-
-  return { mainActor, partnerActor, mainHead, baseActorZ };
-}
-
 export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
   shot,
   aspectRatio,
   subject,
   projectPersonCount,
+  locationTags,
+  timeOfDay,
+  onChangeTimeOfDay,
+  theme = 'light',
   externalProgress = null,
   isExternalPlaying = false,
   onUpdateCameraAdjust,
@@ -945,9 +627,7 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
 
   const [isPlaying, setIsPlaying] = useState(true);
   const [speedMultiplier, setSpeedMultiplier] = useState<1 | 0.5>(1);
-  const [stageType, setStageType] = useState<StageSceneType>(
-    shot.stageType || 'person'
-  );
+  const stageType: StageSceneType = shot.stageType || 'person';
   const [isCompanionFullscreen, setIsCompanionFullscreen] = useState(false);
   const [showAdjustPanel, setShowAdjustPanel] = useState(false);
   const [showSaveForm, setShowSaveForm] = useState(false);
@@ -956,10 +636,47 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
   const [localAdjust, setLocalAdjust] = useState<CameraAdjustment | undefined>(
     shot.cameraAdjust
   );
+  const [backdropOverrideState, setBackdropOverrideState] = useState<{
+    shotId: string;
+    value: LocationBackdropType | 'auto';
+  } | null>(null);
+  const backdropOverride: LocationBackdropType | 'auto' =
+    backdropOverrideState?.shotId === shot.id
+      ? backdropOverrideState.value
+      : 'auto';
+  const [localTimeOfDay, setLocalTimeOfDay] = useState<TimeOfDay>(() =>
+    resolveTimeOfDay(timeOfDay, locationTags)
+  );
   const [progress, setProgress] = useState(0);
   const [focalLabel, setFocalLabel] = useState('');
 
+  const activeTimeOfDay: TimeOfDay = onChangeTimeOfDay
+    ? resolveTimeOfDay(timeOfDay, locationTags)
+    : localTimeOfDay;
+  const handleSelectTimeOfDay = (t: TimeOfDay) => {
+    setLocalTimeOfDay(t);
+    onChangeTimeOfDay?.(t);
+  };
+
   const cameraWork = getCameraWorkById(shot.cameraWorkId);
+  const shotBackdropCue = {
+    shortTitle: shot.shortTitle,
+    text: shot.text,
+    orientation: shot.orientation,
+    section: shot.section,
+    cameraWorkId: shot.cameraWorkId,
+    shotSize: shot.shotSize,
+  };
+  const autoBackdrop = resolveLocationBackdrop(
+    locationTags,
+    stageType,
+    shotBackdropCue
+  );
+  const backdrop =
+    backdropOverride === 'auto' ? autoBackdrop : backdropOverride;
+  const useNightSky =
+    backdrop === 'night-city' || activeTimeOfDay === 'night';
+  const locationTagsKey = (locationTags || []).join(',');
   const showPerson = isShotWithPerson(shot, subject);
   const isTwoPerson =
     showPerson &&
@@ -985,15 +702,16 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
       subject === '恋人・パートナー' ||
       subject === '友達');
 
-  useEffect(() => {
-    setStageType(shot.stageType || 'person');
-  }, [shot.id, shot.stageType]);
-
   const cameraAdjustRef = useRef<CameraAdjustment | undefined>(shot.cameraAdjust);
+  const prevAdjustSyncKeyRef = useRef<string>('');
+  const nextAdjustSyncKey = `${shot.id}:${JSON.stringify(shot.cameraAdjust || {})}`;
+  if (prevAdjustSyncKeyRef.current !== nextAdjustSyncKey) {
+    prevAdjustSyncKeyRef.current = nextAdjustSyncKey;
+    cameraAdjustRef.current = shot.cameraAdjust;
+  }
 
   useEffect(() => {
     setLocalAdjust(shot.cameraAdjust);
-    cameraAdjustRef.current = shot.cameraAdjust;
   }, [shot.id, shot.cameraAdjust]);
 
   useEffect(() => {
@@ -1034,149 +752,88 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
     speedRef.current = speedMultiplier;
   }, [speedMultiplier]);
 
+  interface RenderParams {
+    shot: PlannedShot;
+    stageType: StageSceneType;
+    showPerson: boolean;
+    isTwoPerson: boolean;
+    faceBackdrop: boolean;
+    isBackgroundFocus: boolean;
+    aspectRatio: AspectRatio;
+    theme: 'light' | 'dark';
+    palette: StudioPalette;
+  }
+
+  const renderParamsRef = useRef<RenderParams>({
+    shot,
+    stageType,
+    showPerson,
+    isTwoPerson,
+    faceBackdrop,
+    isBackgroundFocus,
+    aspectRatio,
+    theme,
+    palette: STUDIO_PALETTES[theme],
+  });
+  renderParamsRef.current = {
+    shot,
+    stageType,
+    showPerson,
+    isTwoPerson,
+    faceBackdrop,
+    isBackgroundFocus,
+    aspectRatio,
+    theme,
+    palette: STUDIO_PALETTES[theme],
+  };
+
+  interface StudioEngine {
+    renderer: THREE.WebGLRenderer;
+    scene: THREE.Scene;
+    floorMat: THREE.MeshStandardMaterial;
+    hemiLight: THREE.HemisphereLight;
+    keyLight: THREE.DirectionalLight;
+    rimLight: THREE.DirectionalLight;
+    stageGroup: THREE.Group;
+    overlayGroup: THREE.Group;
+    gridGroup: THREE.Group;
+    cameraRigGroup: THREE.Group;
+    startSphere: THREE.Mesh;
+    endSphere: THREE.Mesh;
+    overviewCamera: THREE.PerspectiveCamera;
+    shotCamera: THREE.PerspectiveCamera;
+    finderCtx: CanvasRenderingContext2D | null;
+    skyKey: string;
+    skyTexture: THREE.CanvasTexture | null;
+    envMap: THREE.Texture | null;
+    appliedTheme: 'light' | 'dark' | null;
+    mainActor: THREE.Group | null;
+    partnerActor: THREE.Group | null;
+    mainHead: THREE.Group | null;
+    mainRig: MannequinRig | null;
+    partnerRig: MannequinRig | null;
+    baseActorZ: number;
+    isMovingShot: boolean;
+    pathTube: THREE.Mesh | null;
+    lastAdjustKey: string;
+    syncTrajectory: (params: RenderParams, adj?: CameraAdjustment) => void;
+    renderFrame: (dtSec: number, advanceClock: boolean) => void;
+  }
+
+  const engineRef = useRef<StudioEngine | null>(null);
+
+  // 1. 永続 WebGLRenderer / Scene / Camera / rAF ループの初期化（マウント時のみ）
   useEffect(() => {
     const overviewCanvas = overviewCanvasRef.current;
     const finderCanvas = finderCanvasRef.current;
     if (!overviewCanvas || !finderCanvas) return;
 
+    const initialParams = renderParamsRef.current;
+    const initPal = initialParams.palette;
+    const initLighting = getTimeOfDayLighting('day', initialParams.theme);
+
     const scene = new THREE.Scene();
-    scene.background = new THREE.Color(0x1c1e24);
-    scene.fog = new THREE.FogExp2(0x1c1e24, 0.052);
-
-    const floorGeo = new THREE.PlaneGeometry(28, 28);
-    floorGeo.rotateX(-Math.PI / 2);
-    const floorMat = new THREE.MeshStandardMaterial({
-      color: 0x20232a,
-      roughness: 0.9,
-      metalness: 0.05,
-    });
-    const floor = new THREE.Mesh(floorGeo, floorMat);
-    floor.position.y = -0.002;
-    scene.add(floor);
-
-    scene.add(new THREE.GridHelper(16, 32, 0x343844, 0x292c35));
-    const mainGrid = new THREE.GridHelper(16, 8, 0x525866, 0x3b404d);
-    mainGrid.position.y = 0.002;
-    scene.add(mainGrid);
-
-    scene.add(new THREE.AmbientLight(0xdbeafe, 0.78));
-
-    const keyLight = new THREE.DirectionalLight(0xfffbeb, 1.55);
-    keyLight.position.set(3.5, 6.0, 4.0);
-    scene.add(keyLight);
-
-    const rimLight = new THREE.DirectionalLight(0x38bdf8, 0.85);
-    rimLight.position.set(-4.0, 3.5, -3.5);
-    scene.add(rimLight);
-
-    const stageGroup = new THREE.Group();
-    const { mainActor, partnerActor, mainHead, baseActorZ } = populateStageProps(
-      stageGroup,
-      stageType,
-      {
-        showPerson,
-        showSubActor,
-        isTwoPerson,
-        hasLandmark,
-        isSilhouetteForeground,
-        faceBackdrop,
-        isHoldingHands,
-      }
-    );
-    scene.add(stageGroup);
-
-    const overlayGroup = new THREE.Group();
-    scene.add(overlayGroup);
-
-    const computeCurvePoints = (adj?: CameraAdjustment): THREE.Vector3[] => {
-      const pts: THREE.Vector3[] = [];
-      for (let i = 0; i <= 40; i++) {
-        const t = i / 40;
-        const pose = evaluateCameraWorkPose(
-          shot,
-          stageType,
-          t,
-          showPerson,
-          isTwoPerson,
-          adj
-        );
-        pts.push(pose.camPos);
-      }
-      return pts;
-    };
-
-    const curvePoints = computeCurvePoints(cameraAdjustRef.current);
-    let lastAdjustKey = JSON.stringify(cameraAdjustRef.current || {});
-    const pathGeo = new THREE.BufferGeometry().setFromPoints(curvePoints);
-    const pathMat = new THREE.LineBasicMaterial({ color: 0xf59e0b, linewidth: 2 });
-    overlayGroup.add(new THREE.Line(pathGeo, pathMat));
-
-    const startSphere = new THREE.Mesh(
-      new THREE.SphereGeometry(0.06, 12, 12),
-      new THREE.MeshBasicMaterial({ color: 0x38bdf8 })
-    );
-    startSphere.position.copy(curvePoints[0]);
-    overlayGroup.add(startSphere);
-
-    const endSphere = new THREE.Mesh(
-      new THREE.SphereGeometry(0.075, 12, 12),
-      new THREE.MeshBasicMaterial({ color: 0xf59e0b })
-    );
-    endSphere.position.copy(curvePoints[curvePoints.length - 1]);
-    overlayGroup.add(endSphere);
-
-    const cameraRig = new THREE.Group();
-    const camBody = new THREE.Mesh(
-      new THREE.BoxGeometry(0.26, 0.17, 0.14),
-      new THREE.MeshStandardMaterial({
-        color: 0x111318,
-        roughness: 0.3,
-        metalness: 0.5,
-      })
-    );
-    cameraRig.add(camBody);
-
-    const camLens = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.065, 0.065, 0.16, 16),
-      new THREE.MeshStandardMaterial({
-        color: 0x9ca3af,
-        roughness: 0.25,
-        metalness: 0.8,
-      })
-    );
-    camLens.rotation.x = Math.PI / 2;
-    camLens.position.z = -0.13;
-    cameraRig.add(camLens);
-
-    const frustumPts = [
-      new THREE.Vector3(0, 0, -0.18),
-      new THREE.Vector3(-0.65, 0.4, -1.6),
-      new THREE.Vector3(0, 0, -0.18),
-      new THREE.Vector3(0.65, 0.4, -1.6),
-      new THREE.Vector3(0, 0, -0.18),
-      new THREE.Vector3(0.65, -0.4, -1.6),
-      new THREE.Vector3(0, 0, -0.18),
-      new THREE.Vector3(-0.65, -0.4, -1.6),
-      new THREE.Vector3(-0.65, 0.4, -1.6),
-      new THREE.Vector3(0.65, 0.4, -1.6),
-      new THREE.Vector3(0.65, 0.4, -1.6),
-      new THREE.Vector3(0.65, -0.4, -1.6),
-      new THREE.Vector3(0.65, -0.4, -1.6),
-      new THREE.Vector3(-0.65, -0.4, -1.6),
-      new THREE.Vector3(-0.65, -0.4, -1.6),
-      new THREE.Vector3(-0.65, 0.4, -1.6),
-    ];
-    cameraRig.add(
-      new THREE.LineSegments(
-        new THREE.BufferGeometry().setFromPoints(frustumPts),
-        new THREE.LineBasicMaterial({
-          color: 0x38bdf8,
-          transparent: true,
-          opacity: 0.55,
-        })
-      )
-    );
-    overlayGroup.add(cameraRig);
+    scene.fog = new THREE.FogExp2(initLighting.fogColor, initPal.fogDensity);
 
     const renderer = new THREE.WebGLRenderer({
       canvas: overviewCanvas,
@@ -1184,85 +841,229 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
       powerPreference: 'high-performance',
     });
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+
+    const floorGeo = new THREE.PlaneGeometry(34, 34);
+    floorGeo.rotateX(-Math.PI / 2);
+    const floorMat = new THREE.MeshStandardMaterial({
+      color: initPal.floor,
+      roughness: 0.92,
+      metalness: 0.04,
+    });
+    const floor = new THREE.Mesh(floorGeo, floorMat);
+    floor.position.y = -0.002;
+    floor.receiveShadow = true;
+    scene.add(floor);
+
+    const hemiLight = new THREE.HemisphereLight(
+      initLighting.hemiSky,
+      initLighting.hemiGround,
+      initLighting.hemiIntensity
+    );
+    scene.add(hemiLight);
+
+    const keyLight = new THREE.DirectionalLight(
+      initLighting.keyColor,
+      initLighting.keyIntensity
+    );
+    keyLight.position.set(
+      initLighting.keyPos[0],
+      initLighting.keyPos[1],
+      initLighting.keyPos[2]
+    );
+    keyLight.castShadow = true;
+    keyLight.shadow.mapSize.width = 1024;
+    keyLight.shadow.mapSize.height = 1024;
+    keyLight.shadow.camera.left = -7;
+    keyLight.shadow.camera.right = 7;
+    keyLight.shadow.camera.top = 7;
+    keyLight.shadow.camera.bottom = -7;
+    scene.add(keyLight);
+
+    const rimLight = new THREE.DirectionalLight(
+      initLighting.rimColor,
+      initLighting.rimIntensity
+    );
+    rimLight.position.set(-4.0, 3.5, -3.5);
+    scene.add(rimLight);
+
+    const stageGroup = new THREE.Group();
+    scene.add(stageGroup);
+
+    const overlayGroup = new THREE.Group();
+    scene.add(overlayGroup);
+
+    const gridGroup = new THREE.Group();
+    overlayGroup.add(gridGroup);
+
+    const cameraRigGroup = new THREE.Group();
+    overlayGroup.add(cameraRigGroup);
+
+    const startSphere = new THREE.Mesh(
+      new THREE.SphereGeometry(0.06, 12, 12),
+      new THREE.MeshBasicMaterial({ color: initPal.frustum })
+    );
+    overlayGroup.add(startSphere);
+
+    const endSphere = new THREE.Mesh(
+      new THREE.SphereGeometry(0.075, 12, 12),
+      new THREE.MeshBasicMaterial({ color: initPal.pathLine })
+    );
+    overlayGroup.add(endSphere);
 
     const overviewCamera = new THREE.PerspectiveCamera(45, 16 / 10, 0.1, 60);
     const shotCamera = new THREE.PerspectiveCamera(
       38,
-      aspectRatio === '16:9' ? 16 / 9 : 9 / 16,
+      initialParams.aspectRatio === '16:9' ? 16 / 9 : 9 / 16,
       0.1,
       50
     );
 
     const finderCtx = finderCanvas.getContext('2d');
 
-    let animFrameId = 0;
-    let lastTime = performance.now();
+    const computeCurvePoints = (
+      params: RenderParams,
+      adj?: CameraAdjustment
+    ): THREE.Vector3[] => {
+      const pts: THREE.Vector3[] = [];
+      for (let i = 0; i <= 40; i++) {
+        const t = i / 40;
+        const pose = evaluateCameraWorkPose(
+          params.shot,
+          params.stageType,
+          t,
+          params.showPerson,
+          params.isTwoPerson,
+          adj
+        );
+        pts.push(pose.camPos);
+      }
+      return pts;
+    };
+
+    const engine: StudioEngine = {
+      renderer,
+      scene,
+      floorMat,
+      hemiLight,
+      keyLight,
+      rimLight,
+      stageGroup,
+      overlayGroup,
+      gridGroup,
+      cameraRigGroup,
+      startSphere,
+      endSphere,
+      overviewCamera,
+      shotCamera,
+      finderCtx,
+      skyKey: '',
+      skyTexture: null,
+      envMap: null,
+      appliedTheme: null,
+      mainActor: null,
+      partnerActor: null,
+      mainHead: null,
+      mainRig: null,
+      partnerRig: null,
+      baseActorZ: 0,
+      isMovingShot: false,
+      pathTube: null,
+      lastAdjustKey: '',
+      syncTrajectory: (params, adj) => {
+        const pts = computeCurvePoints(params, adj);
+        engine.lastAdjustKey = JSON.stringify(adj || {});
+        if (engine.pathTube) {
+          engine.overlayGroup.remove(engine.pathTube);
+          disposeObject3D(engine.pathTube);
+          engine.pathTube = null;
+        }
+        const nextTube = createTrajectoryTube(pts, params.palette);
+        if (nextTube) {
+          engine.overlayGroup.add(nextTube);
+          engine.pathTube = nextTube;
+        }
+        if (pts.length > 0) {
+          engine.startSphere.position.copy(pts[0]);
+          engine.endSphere.position.copy(pts[pts.length - 1]);
+        }
+      },
+      renderFrame: () => {},
+    };
+
     let uiSyncCounter = 0;
+    engine.renderFrame = (dtSec: number, advanceClock: boolean) => {
+      const params = renderParamsRef.current;
+      const { shot: curShot, stageType: curStageType, palette } = params;
 
-    const animate = (now: number) => {
-      animFrameId = requestAnimationFrame(animate);
-      const dt = Math.min(0.1, (now - lastTime) / 1000);
-      lastTime = now;
-
-      // タイムライン再生中なら externalProgress に完全同期、単体表示中ならループ再生
       if (typeof externalProgressRef.current === 'number') {
         progressRef.current = Math.max(
           0,
           Math.min(1, externalProgressRef.current)
         );
-      } else if (isPlayingRef.current) {
-        const loopDuration = Math.max(1.5, shot.durationSec || 3.0);
+      } else if (advanceClock && isPlayingRef.current) {
+        const loopDuration = Math.max(1.5, curShot.durationSec || 3.0);
         progressRef.current =
-          (progressRef.current + (dt * speedRef.current) / loopDuration) % 1;
+          (progressRef.current + (dtSec * speedRef.current) / loopDuration) % 1;
       }
 
       const adjKey = JSON.stringify(cameraAdjustRef.current || {});
-      if (adjKey !== lastAdjustKey) {
-        lastAdjustKey = adjKey;
-        const updatedCurve = computeCurvePoints(cameraAdjustRef.current);
-        pathGeo.setFromPoints(updatedCurve);
-        startSphere.position.copy(updatedCurve[0]);
-        endSphere.position.copy(updatedCurve[updatedCurve.length - 1]);
+      if (adjKey !== engine.lastAdjustKey) {
+        engine.syncTrajectory(params, cameraAdjustRef.current);
       }
 
       const p = progressRef.current;
       const pose = evaluateCameraWorkPose(
-        shot,
-        stageType,
+        curShot,
+        curStageType,
         p,
-        showPerson,
-        isTwoPerson,
+        params.showPerson,
+        params.isTwoPerson,
         cameraAdjustRef.current
       );
 
       uiSyncCounter++;
-      if (uiSyncCounter % 3 === 0) {
+      if (!advanceClock || uiSyncCounter % 3 === 0) {
         setProgress(p);
         setFocalLabel(pose.focalLabel);
       }
 
-      // 被写体の振り返り・歩行位置の更新
-      const actorForwardSign = faceBackdrop ? -1 : 1;
-      if (mainHead) {
-        mainHead.rotation.y = pose.actorHeadYaw;
+      const actorForwardSign = params.faceBackdrop ? -1 : 1;
+      if (engine.mainHead) {
+        engine.mainHead.rotation.y = pose.actorHeadYaw;
       }
-      if (mainActor && stageType !== 'table') {
-        mainActor.position.z = baseActorZ + pose.actorWalkZ * actorForwardSign;
+      applyMannequinAnimation(
+        engine.mainRig,
+        pose.actorWalkZ,
+        p,
+        engine.isMovingShot
+      );
+      applyMannequinAnimation(
+        engine.partnerRig,
+        pose.actorWalkZ,
+        p,
+        engine.isMovingShot
+      );
+      if (engine.mainActor && curStageType !== 'table') {
+        engine.mainActor.position.z =
+          engine.baseActorZ + pose.actorWalkZ * actorForwardSign;
       }
-      if (partnerActor && stageType !== 'table') {
-        partnerActor.position.z =
-          baseActorZ + pose.actorWalkZ * actorForwardSign;
+      if (engine.partnerActor && curStageType !== 'table') {
+        engine.partnerActor.position.z =
+          engine.baseActorZ + pose.actorWalkZ * actorForwardSign;
       }
 
-      shotCamera.position.copy(pose.camPos);
-      shotCamera.up.set(Math.sin(pose.rollRad), Math.cos(pose.rollRad), 0);
-      shotCamera.lookAt(pose.lookAt);
-      shotCamera.fov = pose.fov;
-      shotCamera.aspect = aspectRatio === '16:9' ? 16 / 9 : 9 / 16;
-      shotCamera.updateProjectionMatrix();
+      engine.shotCamera.position.copy(pose.camPos);
+      engine.shotCamera.up.set(Math.sin(pose.rollRad), Math.cos(pose.rollRad), 0);
+      engine.shotCamera.lookAt(pose.lookAt);
+      engine.shotCamera.fov = pose.fov;
+      engine.shotCamera.aspect =
+        params.aspectRatio === '16:9' ? 16 / 9 : 9 / 16;
+      engine.shotCamera.updateProjectionMatrix();
 
-      cameraRig.position.copy(shotCamera.position);
-      cameraRig.quaternion.copy(shotCamera.quaternion);
+      engine.cameraRigGroup.position.copy(engine.shotCamera.position);
+      engine.cameraRigGroup.quaternion.copy(engine.shotCamera.quaternion);
 
       const fWidth = finderCanvas.clientWidth || 320;
       const fHeight = finderCanvas.clientHeight || 180;
@@ -1273,78 +1074,244 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
 
       const oWidth = overviewCanvas.clientWidth || 480;
       const oHeight = overviewCanvas.clientHeight || 260;
-      renderer.setSize(oWidth, oHeight, false);
+      engine.renderer.setSize(oWidth, oHeight, false);
 
-      if (finderCtx) {
-        overlayGroup.visible = false;
-        renderer.render(scene, shotCamera);
+      if (engine.finderCtx) {
+        const ctx = engine.finderCtx;
+        engine.overlayGroup.visible = false;
+        engine.renderer.render(engine.scene, engine.shotCamera);
 
-        finderCtx.clearRect(0, 0, fWidth, fHeight);
-        finderCtx.drawImage(overviewCanvas, 0, 0, fWidth, fHeight);
+        ctx.clearRect(0, 0, fWidth, fHeight);
+        ctx.drawImage(overviewCanvas, 0, 0, fWidth, fHeight);
 
-        finderCtx.strokeStyle = 'rgba(255, 255, 255, 0.16)';
-        finderCtx.lineWidth = 1;
-        finderCtx.beginPath();
-        finderCtx.moveTo(fWidth / 3, 0);
-        finderCtx.lineTo(fWidth / 3, fHeight);
-        finderCtx.moveTo((fWidth * 2) / 3, 0);
-        finderCtx.lineTo((fWidth * 2) / 3, fHeight);
-        finderCtx.moveTo(0, fHeight / 3);
-        finderCtx.lineTo(fWidth, fHeight / 3);
-        finderCtx.moveTo(0, (fHeight * 2) / 3);
-        finderCtx.lineTo(fWidth, (fHeight * 2) / 3);
-        finderCtx.stroke();
+        ctx.strokeStyle = palette.ruleOfThirdsStroke;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(fWidth / 3, 0);
+        ctx.lineTo(fWidth / 3, fHeight);
+        ctx.moveTo((fWidth * 2) / 3, 0);
+        ctx.lineTo((fWidth * 2) / 3, fHeight);
+        ctx.moveTo(0, fHeight / 3);
+        ctx.lineTo(fWidth, fHeight / 3);
+        ctx.moveTo(0, (fHeight * 2) / 3);
+        ctx.lineTo(fWidth, (fHeight * 2) / 3);
+        ctx.stroke();
 
-        // 背景ピントやピント送りショット用の控えめなAFフォーカス枠
-        if (isBackgroundFocus || shot.cameraWorkId === 'rack-focus') {
-          const boxW = Math.round(fWidth * 0.24);
-          const boxH = Math.round(fHeight * 0.34);
-          const bx = Math.round(fWidth * 0.56 - boxW / 2);
-          const by = Math.round(fHeight * 0.36 - boxH / 2);
+        if (params.isBackgroundFocus || curShot.cameraWorkId === 'rack-focus') {
+          const isRack = curShot.cameraWorkId === 'rack-focus';
+          const focusT = isRack ? p * p * (3 - 2 * p) : 1;
+          const boxW = Math.round(
+            fWidth * THREE.MathUtils.lerp(0.28, 0.22, focusT)
+          );
+          const boxH = Math.round(
+            fHeight * THREE.MathUtils.lerp(0.42, 0.32, focusT)
+          );
+          const cx =
+            fWidth *
+            (isRack ? THREE.MathUtils.lerp(0.35, 0.62, focusT) : 0.56);
+          const cy =
+            fHeight *
+            (isRack ? THREE.MathUtils.lerp(0.5, 0.36, focusT) : 0.36);
+          const bx = Math.round(cx - boxW / 2);
+          const by = Math.round(cy - boxH / 2);
           const c = 8;
-          finderCtx.strokeStyle = 'rgba(251, 191, 36, 0.85)';
-          finderCtx.lineWidth = 1.5;
-          finderCtx.beginPath();
-          // 左上
-          finderCtx.moveTo(bx, by + c);
-          finderCtx.lineTo(bx, by);
-          finderCtx.lineTo(bx + c, by);
-          // 右上
-          finderCtx.moveTo(bx + boxW - c, by);
-          finderCtx.lineTo(bx + boxW, by);
-          finderCtx.lineTo(bx + boxW, by + c);
-          // 右下
-          finderCtx.moveTo(bx + boxW, by + boxH - c);
-          finderCtx.lineTo(bx + boxW, by + boxH);
-          finderCtx.lineTo(bx + boxW - c, by + boxH);
-          // 左下
-          finderCtx.moveTo(bx + c, by + boxH);
-          finderCtx.lineTo(bx, by + boxH);
-          finderCtx.lineTo(bx, by + boxH - c);
-          finderCtx.stroke();
+          ctx.strokeStyle = 'rgba(251, 191, 36, 0.9)';
+          ctx.lineWidth = 1.6;
+          ctx.beginPath();
+          ctx.moveTo(bx, by + c);
+          ctx.lineTo(bx, by);
+          ctx.lineTo(bx + c, by);
+          ctx.moveTo(bx + boxW - c, by);
+          ctx.lineTo(bx + boxW, by);
+          ctx.lineTo(bx + boxW, by + c);
+          ctx.moveTo(bx + boxW, by + boxH - c);
+          ctx.lineTo(bx + boxW, by + boxH);
+          ctx.lineTo(bx + boxW - c, by + boxH);
+          ctx.moveTo(bx + c, by + boxH);
+          ctx.lineTo(bx, by + boxH);
+          ctx.lineTo(bx, by + boxH - c);
+          ctx.stroke();
+
+          if (isRack) {
+            ctx.font = '600 10px sans-serif';
+            ctx.fillStyle = 'rgba(251, 191, 36, 0.95)';
+            ctx.fillText(
+              focusT < 0.5 ? '手前ピント' : '奥へピント送り',
+              Math.max(6, bx),
+              Math.max(12, by - 4)
+            );
+          }
         }
       }
 
-      overlayGroup.visible = true;
+      engine.overlayGroup.visible = true;
       const orb = orbitStateRef.current;
-      overviewCamera.aspect = oWidth / Math.max(1, oHeight);
-      overviewCamera.updateProjectionMatrix();
-      overviewCamera.position.set(
+      engine.overviewCamera.aspect = oWidth / Math.max(1, oHeight);
+      engine.overviewCamera.updateProjectionMatrix();
+      engine.overviewCamera.position.set(
         orb.radius * Math.sin(orb.phi) * Math.sin(orb.theta),
         orb.radius * Math.cos(orb.phi),
         orb.radius * Math.sin(orb.phi) * Math.cos(orb.theta)
       );
-      overviewCamera.lookAt(0, 1.1, 0);
+      engine.overviewCamera.lookAt(0, 1.1, 0);
 
-      renderer.render(scene, overviewCamera);
+      engine.renderer.render(engine.scene, engine.overviewCamera);
     };
 
+    engineRef.current = engine;
+
+    let animFrameId = 0;
+    let lastTime = performance.now();
+    const animate = (now: number) => {
+      animFrameId = requestAnimationFrame(animate);
+      const dt = Math.min(0.1, (now - lastTime) / 1000);
+      lastTime = now;
+      engine.renderFrame(dt, true);
+    };
     animFrameId = requestAnimationFrame(animate);
 
     return () => {
       cancelAnimationFrame(animFrameId);
+      engineRef.current = null;
+      disposeObject3D(stageGroup);
+      disposeObject3D(overlayGroup);
+      floorGeo.dispose();
+      floorMat.dispose();
+      engine.skyTexture?.dispose();
+      engine.envMap?.dispose();
       renderer.dispose();
     };
+  }, []);
+
+  // 2. 空・環境反射・ライト・テーマ用オーバーレイ（テーマ・時間帯・夜切替時のみ更新）
+  useEffect(() => {
+    const engine = engineRef.current;
+    if (!engine) return;
+
+    const palette = STUDIO_PALETTES[theme];
+    const lighting = getTimeOfDayLighting(activeTimeOfDay, theme);
+    const nextSkyKey = `${theme}:${activeTimeOfDay}:${useNightSky ? 'night' : 'lit'}`;
+
+    if (engine.skyKey !== nextSkyKey) {
+      engine.skyKey = nextSkyKey;
+      engine.skyTexture?.dispose();
+      engine.skyTexture = useNightSky
+        ? createSkyGradientTexture('#0f172a', '#24344d')
+        : createSkyGradientTexture(lighting.skyTop, lighting.skyBottom);
+      engine.scene.background =
+        engine.skyTexture || new THREE.Color(lighting.fogColor);
+
+      const prevEnv = engine.envMap;
+      const nextEnv = createStudioEnvMap(engine.renderer, lighting);
+      engine.envMap = nextEnv;
+      engine.scene.environment = nextEnv;
+      prevEnv?.dispose();
+    }
+
+    engine.scene.fog = new THREE.FogExp2(
+      useNightSky ? 0x151e30 : lighting.fogColor,
+      palette.fogDensity
+    );
+
+    engine.hemiLight.color.setHex(lighting.hemiSky);
+    engine.hemiLight.groundColor.setHex(lighting.hemiGround);
+    engine.hemiLight.intensity = lighting.hemiIntensity;
+
+    engine.keyLight.color.setHex(lighting.keyColor);
+    engine.keyLight.intensity = lighting.keyIntensity;
+    engine.keyLight.position.set(
+      lighting.keyPos[0],
+      lighting.keyPos[1],
+      lighting.keyPos[2]
+    );
+
+    engine.rimLight.color.setHex(lighting.rimColor);
+    engine.rimLight.intensity = lighting.rimIntensity;
+
+    if (engine.appliedTheme !== theme) {
+      engine.appliedTheme = theme;
+      const studioFloorTex = createProceduralSurfaceTexture('studio', theme);
+      engine.floorMat.map = studioFloorTex || null;
+      engine.floorMat.color.setHex(studioFloorTex ? 0xffffff : palette.floor);
+      engine.floorMat.needsUpdate = true;
+
+      disposeObject3D(engine.gridGroup);
+      engine.gridGroup.clear();
+      engine.gridGroup.add(
+        new THREE.GridHelper(16, 32, palette.gridMinorA, palette.gridMinorB)
+      );
+      const mainGrid = new THREE.GridHelper(
+        16,
+        8,
+        palette.gridMajorA,
+        palette.gridMajorB
+      );
+      mainGrid.position.y = 0.002;
+      engine.gridGroup.add(mainGrid);
+
+      disposeObject3D(engine.cameraRigGroup);
+      engine.cameraRigGroup.clear();
+      engine.cameraRigGroup.add(createCinemaCameraRig(palette, theme));
+
+      (engine.startSphere.material as THREE.MeshBasicMaterial).color.setHex(
+        palette.frustum
+      );
+      (engine.endSphere.material as THREE.MeshBasicMaterial).color.setHex(
+        palette.pathLine
+      );
+    }
+
+    engine.renderFrame(0, false);
+  }, [theme, activeTimeOfDay, useNightSky]);
+
+  // 3. カット・背景・構図変更時：既存エンジン上でステージのみ即時差し替えて同フレーム描画
+  useEffect(() => {
+    const engine = engineRef.current;
+    if (!engine) return;
+
+    const palette = STUDIO_PALETTES[theme];
+    const forcedBackdrop =
+      backdropOverride === 'auto' ? undefined : backdropOverride;
+    const {
+      mainActor,
+      partnerActor,
+      mainHead,
+      mainRig,
+      partnerRig,
+      baseActorZ,
+    } = populateStageProps(
+      engine.stageGroup,
+      stageType,
+      {
+        showPerson,
+        showSubActor,
+        isTwoPerson,
+        hasLandmark,
+        isSilhouetteForeground,
+        faceBackdrop,
+        isHoldingHands,
+      },
+      palette,
+      locationTags,
+      shotBackdropCue,
+      forcedBackdrop,
+      activeTimeOfDay
+    );
+
+    engine.mainActor = mainActor;
+    engine.partnerActor = partnerActor;
+    engine.mainHead = mainHead;
+    engine.mainRig = mainRig;
+    engine.partnerRig = partnerRig;
+    engine.baseActorZ = baseActorZ;
+    engine.isMovingShot =
+      shot.cameraWorkId === 'tracking-follow' ||
+      shot.cameraWorkId === 'lead-backward' ||
+      shot.cameraWorkId === 'side-walk' ||
+      (shot.orientation === 'from-behind' && stageType === 'person');
+
+    engine.syncTrajectory(renderParamsRef.current, cameraAdjustRef.current);
+    engine.renderFrame(0, false);
   }, [
     shot.id,
     shot.cameraWorkId,
@@ -1357,10 +1324,17 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
     shot.personCount,
     shot.focusTarget,
     shot.hasLandmarkBackdrop,
+    shot.shortTitle,
+    shot.text,
+    shot.section,
     subject,
     projectPersonCount,
     aspectRatio,
     stageType,
+    locationTagsKey,
+    backdropOverride,
+    activeTimeOfDay,
+    theme,
   ]);
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -1449,24 +1423,84 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
 
   return (
     <div className={containerClass}>
-      {/* ミニマル・ヘッダー（カット名・ワーク名・カメラ調整・拡大・閉じる） */}
-      <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 border-b border-zinc-200 dark:border-zinc-800">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <Camera className="w-4 h-4 text-amber-500 shrink-0" />
-          <span className="text-xs sm:text-sm font-semibold text-zinc-900 dark:text-zinc-100 truncate">
-            {shot.shortTitle}
-          </span>
-          <span className="text-[11px] px-2 py-0.5 rounded-md bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300 font-medium shrink-0">
-            {cameraWork.shortName}
-          </span>
+      {/* ミニマル・2行固定ヘッダー（カット名による折り返しズレを防止） */}
+      <div className="px-4 py-2.5 border-b border-zinc-200 dark:border-zinc-800 space-y-2">
+        <div className="flex items-center justify-between gap-2 min-h-[26px]">
+          <div className="flex items-center gap-2 min-w-0 flex-1">
+            <Camera className="w-4 h-4 text-amber-500 shrink-0" />
+            <span
+              className="text-xs sm:text-sm font-semibold text-zinc-900 dark:text-zinc-100 truncate"
+              title={shot.shortTitle}
+            >
+              {shot.shortTitle}
+            </span>
+            <span className="text-[11px] px-2 py-0.5 rounded-md bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300 font-medium shrink-0">
+              {cameraWork.shortName}
+            </span>
+          </div>
+
+          {onClose && !isCompanionFullscreen && (
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-2 py-1 rounded-lg text-xs text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition shrink-0"
+              title="3Dプレビューを閉じる"
+            >
+              ✕
+            </button>
+          )}
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2">
+          <div
+            className="inline-flex items-center bg-zinc-100 dark:bg-zinc-800 p-0.5 rounded-lg border border-zinc-200 dark:border-zinc-700 shrink-0"
+            role="group"
+            aria-label="時間帯"
+          >
+            {TIME_OF_DAY_OPTIONS.map((opt) => (
+              <button
+                key={opt.value}
+                type="button"
+                onClick={() => handleSelectTimeOfDay(opt.value)}
+                className={`px-2 py-0.5 rounded-md text-[11px] font-medium transition ${
+                  activeTimeOfDay === opt.value
+                    ? 'bg-white dark:bg-zinc-900 text-zinc-900 dark:text-amber-300 shadow-sm'
+                    : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+
+          <select
+            value={backdropOverride}
+            onChange={(e) =>
+              setBackdropOverrideState({
+                shotId: shot.id,
+                value: e.target.value as LocationBackdropType | 'auto',
+              })
+            }
+            aria-label="3D背景シーン"
+            className="w-[176px] truncate bg-zinc-100 dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 rounded-lg px-2 py-1 text-xs font-medium text-zinc-700 dark:text-zinc-200 shrink-0"
+          >
+            <option value="auto">
+              背景: 自動 ({LOCATION_BACKDROP_LABELS[autoBackdrop]})
+            </option>
+            {(
+              Object.keys(LOCATION_BACKDROP_LABELS) as LocationBackdropType[]
+            ).map((key) => (
+              <option key={key} value={key}>
+                {LOCATION_BACKDROP_LABELS[key]}
+              </option>
+            ))}
+          </select>
+
           {onUpdateCameraAdjust && (
             <button
               type="button"
               onClick={() => setShowAdjustPanel((v) => !v)}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium transition ${
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium transition shrink-0 ${
                 showAdjustPanel
                   ? 'bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900'
                   : 'bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-200 dark:hover:bg-zinc-700'
@@ -1474,16 +1508,18 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
             >
               <SlidersHorizontal className="w-3.5 h-3.5" />
               カメラ調整
-              {hasCustomAdjust && (
-                <span className="w-1.5 h-1.5 rounded-full bg-amber-500" />
-              )}
+              <span
+                className={`w-1.5 h-1.5 rounded-full ${
+                  hasCustomAdjust ? 'bg-amber-500' : 'bg-transparent'
+                }`}
+              />
             </button>
           )}
 
           <button
             type="button"
             onClick={() => setIsCompanionFullscreen((v) => !v)}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-200 dark:hover:bg-zinc-700 transition"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-200 dark:hover:bg-zinc-700 transition shrink-0 sm:ml-auto"
           >
             {isCompanionFullscreen ? (
               <>
@@ -1495,32 +1531,20 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
               </>
             )}
           </button>
-
-          {onClose && !isCompanionFullscreen && (
-            <button
-              type="button"
-              onClick={onClose}
-              className="px-2 py-1 rounded-lg text-xs text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition"
-              title="3Dプレビューを閉じる"
-            >
-              ✕
-            </button>
-          )}
         </div>
       </div>
 
-      {/* 2視点メインエリア（3D空間はライトモードでもダークスタジオを維持） */}
+      {/* 2視点メインエリア（ライトモード時は明るい建築模型スタジオ、ダークモード時はクリアスレート） */}
       <div
         className={`grid grid-cols-1 lg:grid-cols-12 gap-3 p-3 bg-zinc-50 dark:bg-[#141519] ${
           isCompanionFullscreen ? 'flex-1 items-stretch' : ''
         }`}
       >
-        <div className="lg:col-span-7 relative rounded-lg overflow-hidden bg-[#16181d] border border-zinc-800 flex flex-col">
+        <div className="lg:col-span-7 relative rounded-lg overflow-hidden bg-slate-200 dark:bg-[#242c3b] border border-slate-300 dark:border-slate-700/80 flex flex-col">
           <div className="absolute top-2.5 left-2.5 z-10 pointer-events-none">
-            <span className="px-2 py-0.5 rounded text-[11px] font-medium bg-black/55 backdrop-blur-sm text-zinc-200 border border-white/10">
-              {showPerson
-                ? '俯瞰ステージ（青矢印＝正面）'
-                : '俯瞰ステージ（風景・人物なし）'}
+            <span className="px-2 py-0.5 rounded text-[11px] font-medium bg-white/85 dark:bg-slate-900/75 backdrop-blur-sm text-slate-700 dark:text-slate-100 border border-slate-300/80 dark:border-white/15">
+              俯瞰ステージ · {LOCATION_BACKDROP_LABELS[backdrop]}
+              {!showPerson ? '（人物なし）' : ''}
             </span>
           </div>
 
@@ -1535,27 +1559,29 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
           />
         </div>
 
-        <div className="lg:col-span-5 relative rounded-lg overflow-hidden bg-[#121317] border border-zinc-800 flex flex-col items-center justify-center p-2.5">
-          <div className="w-full flex items-center justify-between mb-1.5 px-0.5 gap-2">
-            <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-zinc-200 truncate">
-              <Eye className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-              {focalLabel || `${shot.focalLength} / ${shot.shotSize}`}
+        <div className="lg:col-span-5 relative rounded-lg overflow-hidden bg-slate-100 dark:bg-[#1e2636] border border-slate-300 dark:border-slate-700/80 flex flex-col items-center justify-center p-2.5">
+          <div className="w-full h-6 flex items-center justify-between mb-1.5 px-0.5 gap-2">
+            <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-800 dark:text-zinc-200 min-w-0 truncate">
+              <Eye className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+              <span className="truncate">
+                {focalLabel || `${shot.focalLength} / ${shot.shotSize}`}
+              </span>
             </span>
             <div className="flex items-center gap-1.5 shrink-0">
               {(isBackgroundFocus || shot.cameraWorkId === 'rack-focus') && (
-                <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/40 text-[10px] font-medium">
+                <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-800 dark:text-amber-300 border border-amber-500/40 text-[10px] font-medium whitespace-nowrap">
                   {shot.cameraWorkId === 'rack-focus'
                     ? 'ピント送り: 手前→奥'
                     : 'ピント: 背景'}
                 </span>
               )}
-              <span className="text-[11px] font-mono text-zinc-400">
+              <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-zinc-400 shrink-0">
                 {shot.durationSec}s
               </span>
             </div>
           </div>
 
-          <div className="w-full flex-1 flex items-center justify-center bg-[#0d0e11] rounded border border-zinc-800/80 p-1.5">
+          <div className="w-full flex-1 flex items-center justify-center bg-slate-200/70 dark:bg-[#161c28] rounded border border-slate-300/80 dark:border-slate-700/80 p-1.5">
             <div
               className={
                 aspectRatio === '16:9'
@@ -1758,9 +1784,9 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
         </div>
       )}
 
-      {/* 下部コントロール（再生コントロール + 撮り方カンペ1行） */}
-      <div className="px-4 py-2.5 border-t border-zinc-200 dark:border-zinc-800 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2">
+      {/* 下部コントロール（再生コントロール + 撮り方カンペ1行固定） */}
+      <div className="px-4 py-2.5 border-t border-zinc-200 dark:border-zinc-800 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 sm:gap-3">
+        <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
             disabled={isExternalPlaying}
@@ -1770,7 +1796,7 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
                 ? 'タイムライン再生中は操作できません'
                 : 'このクリップ内を再生 / 一時停止'
             }
-            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 hover:opacity-90 disabled:opacity-40 disabled:cursor-not-allowed transition"
+            className="inline-flex items-center justify-center gap-1 min-w-[96px] px-2.5 py-1 rounded-lg text-xs font-medium bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 hover:opacity-90 disabled:opacity-40 disabled:cursor-not-allowed transition"
           >
             {!isExternalPlaying && isPlaying ? (
               <Pause className="w-3 h-3" />
@@ -1784,7 +1810,7 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
             type="button"
             disabled={isExternalPlaying}
             onClick={() => setSpeedMultiplier((s) => (s === 1 ? 0.5 : 1))}
-            className="px-2 py-1 rounded-lg text-xs bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-700 disabled:opacity-40 disabled:cursor-not-allowed transition"
+            className="px-2 py-1 rounded-lg text-xs font-mono tabular-nums bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-700 disabled:opacity-40 disabled:cursor-not-allowed transition"
           >
             {speedMultiplier === 1 ? '1.0x' : '0.5x'}
           </button>
@@ -1806,11 +1832,22 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
           </div>
         </div>
 
-        <p className="text-xs text-zinc-600 dark:text-zinc-300 truncate">
+        <p
+          className="text-xs text-zinc-600 dark:text-zinc-300 truncate min-w-0 sm:flex-1 sm:text-right"
+          title={`${cameraWork.companionTip}${
+            cameraWork.easing ? ` — ${cameraWork.easing}` : ''
+          }`}
+        >
           <span className="font-semibold text-zinc-900 dark:text-zinc-100 mr-1.5">
             撮り方:
           </span>
           {cameraWork.companionTip}
+          {cameraWork.easing ? (
+            <span className="text-zinc-400 dark:text-zinc-500">
+              {' '}
+              — {cameraWork.easing}
+            </span>
+          ) : null}
         </p>
       </div>
     </div>

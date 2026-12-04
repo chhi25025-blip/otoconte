@@ -1,5 +1,6 @@
 import {
   CameraAngleType,
+  CameraLensSpec,
   CameraWork,
   FocalLengthOption,
   PlannedShot,
@@ -173,6 +174,108 @@ export function getDefaultFocalForShotSize(size: ShotSize): FocalLengthOption {
   return '85mm';
 }
 
+export const LENS_PRESETS: {
+  label: string;
+  lenses: Omit<CameraLensSpec, 'id'>[];
+}[] = [
+  {
+    label: 'スマホ (16-75mm)',
+    lenses: [{ label: 'スマホ広角〜望遠', minMm: 16, maxMm: 75 }],
+  },
+  {
+    label: '標準ズーム (24-70mm)',
+    lenses: [{ label: '標準ズーム', minMm: 24, maxMm: 70 }],
+  },
+  {
+    label: '広角+50mm単焦点',
+    lenses: [
+      { label: '広角ズーム', minMm: 16, maxMm: 35 },
+      { label: '単焦点50mm', minMm: 50, maxMm: 50 },
+    ],
+  },
+  {
+    label: '単焦点 35mm',
+    lenses: [{ label: '単焦点35mm', minMm: 35, maxMm: 35 }],
+  },
+  {
+    label: '単焦点 50mm',
+    lenses: [{ label: '単焦点50mm', minMm: 50, maxMm: 50 }],
+  },
+];
+
+export function hasZoomCapability(lenses?: CameraLensSpec[]): boolean {
+  if (!lenses || lenses.length === 0) return true;
+  return lenses.some((l) => l.maxMm - l.minMm >= 8);
+}
+
+export function isFocalMmCoveredByLenses(
+  mm: number,
+  lenses?: CameraLensSpec[]
+): boolean {
+  if (!lenses || lenses.length === 0) return true;
+  return lenses.some((l) => mm >= l.minMm && mm <= l.maxMm);
+}
+
+export function snapFocalForLenses(
+  desiredOption: FocalLengthOption,
+  lenses?: CameraLensSpec[]
+): { focalLength: FocalLengthOption; exactMm?: number } {
+  if (!lenses || lenses.length === 0) {
+    return { focalLength: desiredOption };
+  }
+  const desiredMm = getDefaultFocalMm(desiredOption);
+  if (isFocalMmCoveredByLenses(desiredMm, lenses)) {
+    return { focalLength: desiredOption };
+  }
+
+  let bestClampedMm = getDefaultFocalMm(desiredOption);
+  let bestDist = Infinity;
+  for (const l of lenses) {
+    const clamped = Math.max(l.minMm, Math.min(l.maxMm, desiredMm));
+    const d = Math.abs(clamped - desiredMm);
+    if (d < bestDist) {
+      bestDist = d;
+      bestClampedMm = clamped;
+    }
+  }
+
+  const coveredOpts = FOCAL_LENGTH_OPTIONS.filter((opt) =>
+    isFocalMmCoveredByLenses(getDefaultFocalMm(opt.value), lenses)
+  );
+  const optionPool =
+    coveredOpts.length > 0 ? coveredOpts : FOCAL_LENGTH_OPTIONS;
+
+  let nearestOption: FocalLengthOption = optionPool[0].value;
+  let nearestOptDist = Infinity;
+  for (const opt of optionPool) {
+    const optMm = getDefaultFocalMm(opt.value);
+    const d = Math.abs(optMm - bestClampedMm);
+    if (d < nearestOptDist) {
+      nearestOptDist = d;
+      nearestOption = opt.value;
+    }
+  }
+
+  if (Math.abs(getDefaultFocalMm(nearestOption) - bestClampedMm) >= 1) {
+    return { focalLength: nearestOption, exactMm: Math.round(bestClampedMm) };
+  }
+  return { focalLength: nearestOption };
+}
+
+export function getEffectiveShotFocalMm(
+  shot: Pick<PlannedShot, 'focalLength' | 'cameraAdjust'>
+): number {
+  return typeof shot.cameraAdjust?.focalLengthMm === 'number'
+    ? Math.round(shot.cameraAdjust.focalLengthMm)
+    : getDefaultFocalMm(shot.focalLength);
+}
+
+export function formatEffectiveShotFocal(
+  shot: Pick<PlannedShot, 'focalLength' | 'cameraAdjust'>
+): string {
+  return `${getEffectiveShotFocalMm(shot)}mm`;
+}
+
 export const CAMERA_WORKS: CameraWork[] = [
   {
     id: 'fix',
@@ -185,6 +288,10 @@ export const CAMERA_WORKS: CameraWork[] = [
     goodForRoles: ['intro', 'build', 'peak', 'outro'],
     effect: 'カメラを止め、構図の美しさと光・風の揺れに視線を集中させる',
     companionTip: 'カメラは動かさずピタッと止め、中の景色や相手が動くのをそのまま撮る',
+    synonyms: ['フィックス', '固定'],
+    easing: '完全静止',
+    difficulty: '低',
+    maxPerPlan: null,
   },
   {
     id: 'rack-focus',
@@ -197,6 +304,11 @@ export const CAMERA_WORKS: CameraWork[] = [
     goodForRoles: ['intro', 'build', 'peak'],
     effect: 'カメラ位置は固定のまま、手前の前ボケから奥の主役へピントを移動させて視線を誘導する',
     companionTip: '最初は手前の草花やカップにピントを合わせ、画面の奥の人物をタッチしてピントを送る',
+    caution: '1プラン最大2回',
+    synonyms: ['ラックフォーカス', 'フォーカス送り'],
+    easing: '一定速度でピント送り',
+    difficulty: '中',
+    maxPerPlan: 2,
   },
   {
     id: 'frame-in-out',
@@ -209,6 +321,11 @@ export const CAMERA_WORKS: CameraWork[] = [
     goodForRoles: ['intro', 'build', 'outro'],
     effect: '固定した画面の中に人物が歩いて入ってくる（または抜けていく）ことで映画的な編集点を作る',
     companionTip: 'カメラは景色に向けて固定し、合図で相手に画面の端から歩いて横切ってもらう',
+    caution: '1プラン最大2回',
+    synonyms: ['フレームイン', 'フレームアウト'],
+    easing: 'カメラ静止・被写体等速通過',
+    difficulty: '低',
+    maxPerPlan: 2,
   },
   {
     id: 'dolly-in',
@@ -221,6 +338,10 @@ export const CAMERA_WORKS: CameraWork[] = [
     goodForRoles: ['peak'],
     effect: 'ここぞのサビ頭で被写体との距離を物理的に縮め、感情の濃さを最大化する',
     companionTip: 'ズームは使わず、すり足でゆっくり1〜2歩だけ前に近づく',
+    synonyms: ['クリープイン', 'プッシュイン'],
+    easing: 'ゆっくり等速（止め際に減速）',
+    difficulty: '中',
+    maxPerPlan: null,
   },
   {
     id: 'dolly-back',
@@ -231,8 +352,12 @@ export const CAMERA_WORKS: CameraWork[] = [
     equipment: '手持ち(後方注意)',
     goodForEmotions: ['切ない', 'ノスタルジック', '静か'],
     goodForRoles: ['outro'],
-    effect: '被写体から少しずつ離れ、周囲の景色に溶け込む旅の余韻を残す',
+    effect: '被写体から少しずつ離れ、別れや孤独感・周囲の景色に溶け込む旅の余韻を残す',
     companionTip: '後ろの足元に気をつけて、ゆっくり2歩下がりながら景色を広げる',
+    synonyms: ['プルアウト', 'クリープアウト'],
+    easing: 'ゆっくり等速（終端で余韻減速）',
+    difficulty: '中',
+    maxPerPlan: null,
   },
   {
     id: 'tracking-side',
@@ -245,6 +370,10 @@ export const CAMERA_WORKS: CameraWork[] = [
     goodForRoles: ['build', 'peak'],
     effect: '歩く人物の真横（90度）を並走し、流れる背景と横顔の躍動感を捉える',
     companionTip: '歩く人の真横に並び、横顔を捉えたまま同じスピードで横に歩いて撮る',
+    synonyms: ['トラッキング', '横並走'],
+    easing: '被写体と等速並走',
+    difficulty: '中',
+    maxPerPlan: null,
   },
   {
     id: 'tracking-behind',
@@ -257,6 +386,10 @@ export const CAMERA_WORKS: CameraWork[] = [
     goodForRoles: ['build'],
     effect: '歩く背中を一定距離で追いかけ、一緒に旅している没入感を作る',
     companionTip: '歩く人の2m後ろを、距離を変えずに同じ歩調でついていく',
+    synonyms: ['フォローショット', '後方トラッキング'],
+    easing: '被写体と等速追従',
+    difficulty: '低',
+    maxPerPlan: null,
   },
   {
     id: 'pan-slow',
@@ -269,6 +402,10 @@ export const CAMERA_WORKS: CameraWork[] = [
     goodForRoles: ['intro', 'outro'],
     effect: '立ち位置は固定したまま視界を横に広げ、ロケーションのスケール感を伝える',
     companionTip: '足は動かさず、腰の回転で左から右へ4秒かけて一定速度で向ける',
+    synonyms: ['パン', 'スローパン'],
+    easing: 'ゆっくり等速（止め際に減速）',
+    difficulty: '低',
+    maxPerPlan: null,
   },
   {
     id: 'tilt-up',
@@ -281,6 +418,10 @@ export const CAMERA_WORKS: CameraWork[] = [
     goodForRoles: ['intro', 'peak'],
     effect: '水面や足元から空・建物の上部へ視線を引き上げ、高揚感と開放感を作る',
     companionTip: '最初は地面や水面を映し、ゆっくり空へ向かってカメラを上に向ける',
+    synonyms: ['ティルトアップ'],
+    easing: 'ゆっくり等速（空で減速）',
+    difficulty: '低',
+    maxPerPlan: null,
   },
   {
     id: 'tilt-down',
@@ -291,8 +432,12 @@ export const CAMERA_WORKS: CameraWork[] = [
     equipment: '手持ち可',
     goodForEmotions: ['静か', '切ない', 'ノスタルジック'],
     goodForRoles: ['intro', 'outro'],
-    effect: '空や木漏れ日から地上の被写体へ視線を降ろし、物語を導入・着地させる',
+    effect: '空や木漏れ日から地上の被写体へ視線を降ろし、物語の導入や終息感・余韻の締めを作る',
     companionTip: '空や木の上から撮り始め、ゆっくりカメラを下げて人物を画面に入れる',
+    synonyms: ['ティルトダウン'],
+    easing: 'ゆっくり等速（着地で減速）',
+    difficulty: '低',
+    maxPerPlan: null,
   },
   {
     id: 'crane-rise',
@@ -305,6 +450,11 @@ export const CAMERA_WORKS: CameraWork[] = [
     goodForRoles: ['peak', 'intro'],
     effect: '手前の遮蔽物（草や柵）の陰からすっと立ち上がり、奥の絶景をドラマチックに明かす',
     companionTip: 'しゃがんだ状態から撮り始め、膝を伸ばしてゆっくり立ち上がりながら前を映す',
+    caution: '1プラン最大2回',
+    synonyms: ['ライズアップ'],
+    easing: '下から滑らかに上昇→上で減速',
+    difficulty: '低',
+    maxPerPlan: 2,
   },
   {
     id: 'arc-circle',
@@ -318,6 +468,10 @@ export const CAMERA_WORKS: CameraWork[] = [
     effect: '被写体を軸に円弧を描いて移動し、背景と光の流れをダイナミックに変化させる（1プラン1回限定）',
     companionTip: '相手を中心に、斜め前から横へと半円を描くように回り込みながら撮る',
     caution: '1プラン最大1回',
+    synonyms: ['サークルショット', 'オービット', 'アーク'],
+    easing: '一定の角速度で滑らかに旋回',
+    difficulty: '中',
+    maxPerPlan: 1,
   },
   {
     id: 'truck-slide',
@@ -330,6 +484,10 @@ export const CAMERA_WORKS: CameraWork[] = [
     goodForRoles: ['intro', 'build', 'peak'],
     effect: '手前の木や柱と奥の景色のズレ（視差）を生み、立体感のある映像にする',
     companionTip: '手前の木や柱を画面の端に入れながら、カニ歩きでゆっくり真横に2〜3歩スライドする',
+    synonyms: ['トラック', 'パララックススライド'],
+    easing: 'ゆっくり等速スライド',
+    difficulty: '中',
+    maxPerPlan: null,
   },
   {
     id: 'dolly-tilt-up',
@@ -342,6 +500,11 @@ export const CAMERA_WORKS: CameraWork[] = [
     goodForRoles: ['build', 'peak'],
     effect: '前へ進みながら視線を空や建物の上部へ上げていき、到着の高揚感を演出する',
     companionTip: '地面や道から撮り始め、ゆっくり前へ歩きながら空や建物の屋根へカメラを上げる',
+    caution: '1プラン最大2回',
+    synonyms: ['前進見上げ', 'リビール'],
+    easing: 'ゆっくり前進しながら後半で見上げ',
+    difficulty: '中',
+    maxPerPlan: 2,
   },
   {
     id: 'zoom-in',
@@ -354,6 +517,10 @@ export const CAMERA_WORKS: CameraWork[] = [
     goodForRoles: ['build', 'peak'],
     effect: '立ち位置を変えずに視線だけを奥の光や建物・表情へじわっと寄せる',
     companionTip: '足は止めたまま、レンズのズーム（スマホなら指で拡大）をゆっくり回して奥の主役に寄る',
+    synonyms: ['ズームイン'],
+    easing: 'じわっと等速ズーム',
+    difficulty: '低',
+    maxPerPlan: null,
   },
   {
     id: 'zoom-out',
@@ -366,6 +533,10 @@ export const CAMERA_WORKS: CameraWork[] = [
     goodForRoles: ['intro', 'outro'],
     effect: '細部のクローズアップからカメラを引かずに景色全体を明かし、余韻を残す',
     companionTip: '最初は光や細部に寄った状態から始め、足は止めたままゆっくり引いて全体の景色を明かす',
+    synonyms: ['ズームアウト'],
+    easing: 'じわっと等速ズームアウト',
+    difficulty: '低',
+    maxPerPlan: null,
   },
   {
     id: 'pedestal-down',
@@ -378,6 +549,11 @@ export const CAMERA_WORKS: CameraWork[] = [
     goodForRoles: ['intro', 'build', 'outro'],
     effect: '目線の高さから低い位置へカメラを降ろし、水面や地面の質感を近く見せる',
     companionTip: '目線の高さから撮り始め、膝をゆっくり曲げて地面やテーブルの高さまでカメラを降ろす',
+    caution: '1プラン最大2回',
+    synonyms: ['ペデスタルダウン', 'しゃがみ込み'],
+    easing: 'ゆっくり降下（着地で減速）',
+    difficulty: '低',
+    maxPerPlan: 2,
   },
   {
     id: 'whip-pan',
@@ -390,6 +566,46 @@ export const CAMERA_WORKS: CameraWork[] = [
     goodForRoles: ['build', 'peak'],
     effect: 'カットの終わりにカメラを素早く横振りし、次の場所や時間帯へテンポよく繋ぐ',
     companionTip: 'カットの最後の瞬間だけ、右または左へ素早くカメラを振って次の場面へ繋ぐ',
+    caution: '1プラン最大1回',
+    synonyms: ['ウィップパン', 'スウィッシュパン'],
+    easing: '前半静止→終盤35%で一気に加速',
+    difficulty: '中',
+    maxPerPlan: 1,
+  },
+  {
+    id: 'handheld',
+    name: 'ハンドヘルド（密着手持ち）',
+    shortName: 'ハンドヘルド',
+    isStatic: false,
+    speed: 'ゆっくり',
+    equipment: '手持ち（自然な揺れを活かす）',
+    goodForEmotions: ['ゆるい', 'ノスタルジック', 'ワクワク', '切ない'],
+    goodForRoles: ['build', 'peak'],
+    effect: '意図的な微細手ブレでリアルさ・密着感・その場にいる臨場感を出す（多用禁止・目安1〜2カット）',
+    companionTip: '強く固定しすぎず、自然な呼吸のリズムで被写体に寄り添って撮る',
+    caution: '1プラン最大2回',
+    synonyms: ['手持ち', 'ハンディ'],
+    easing: '自然な呼吸リズムの微細揺れ',
+    difficulty: '低',
+    maxPerPlan: 2,
+  },
+  {
+    id: 'dolly-zoom',
+    name: 'ドリーズーム（背景圧縮・特別枠）',
+    shortName: 'ドリーズーム',
+    isStatic: false,
+    speed: 'ゆっくり',
+    equipment: 'ズームレンズ＋手持ち / ジンバル',
+    goodForEmotions: ['シネマティック', '力強い', '切ない'],
+    goodForRoles: ['peak'],
+    effect: '被写体の大きさを保ったまま背景だけが迫る/遠ざかる特殊効果（自動生成には含めない特別枠）',
+    companionTip: 'ゆっくり後ろへ下がりながら同時にズームインし、画面内の主役サイズを一定に保つ',
+    caution: '難易度高・特別枠（最大1回）',
+    synonyms: ['めまいショット', 'バーティゴ', 'ヒッチコックズーム'],
+    easing: '後退とズームインを同時等速で同期',
+    difficulty: '高',
+    maxPerPlan: 1,
+    specialOnly: true,
   },
 ];
 
