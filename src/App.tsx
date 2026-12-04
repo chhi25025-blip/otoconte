@@ -1288,6 +1288,28 @@ export function App() {
     }
   };
 
+  const handleAttachAudioOnly = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !activeProject) return;
+
+    const objectUrl = URL.createObjectURL(file);
+    setAudioUrlMap((prev) => {
+      const oldUrl = prev[activeProject.id];
+      if (oldUrl && oldUrl.startsWith('blob:') && oldUrl !== objectUrl) {
+        URL.revokeObjectURL(oldUrl);
+      }
+      return {
+        ...prev,
+        [activeProject.id]: objectUrl,
+      };
+    });
+    void saveProjectAudioBlob(activeProject.id, file);
+    triggerNotice(
+      `「${file.name}」を再生用に紐付けました（カット割りはそのまま）`
+    );
+  };
+
   // ★明示的「この区間でカットを再生成」ボタンのハンドラ
   const handleExplicitRegenerateFromTrim = () => {
     if (!activeProject) return;
@@ -2826,22 +2848,35 @@ export function App() {
                       </p>
                     </div>
 
-                    <label className="cursor-pointer inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 hover:opacity-90 transition">
-                      <Upload className="w-3.5 h-3.5" />
-                      <span>
-                        {audioLoading
-                          ? '解析中...'
-                          : activeProject.audioFileName
-                          ? `音源を変更 (${activeProject.audioFileName})`
-                          : '音源 / 動画を入れる'}
-                      </span>
-                      <input
-                        type="file"
-                        accept="audio/*,video/mp4,video/quicktime,.mp3,.wav,.m4a,.mp4,.mov"
-                        onChange={handleBoardAudioUpload}
-                        className="hidden"
-                      />
-                    </label>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <label className="cursor-pointer inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-50 dark:hover:bg-zinc-700 transition">
+                        <Music className="w-3.5 h-3.5 text-amber-500" />
+                        <span>音源だけ紐付け（カット維持）</span>
+                        <input
+                          type="file"
+                          accept="audio/*,video/mp4,video/quicktime,.mp3,.wav,.m4a,.mp4,.mov"
+                          onChange={handleAttachAudioOnly}
+                          className="hidden"
+                        />
+                      </label>
+
+                      <label className="cursor-pointer inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 hover:opacity-90 transition">
+                        <Upload className="w-3.5 h-3.5" />
+                        <span>
+                          {audioLoading
+                            ? '解析中...'
+                            : activeProject.audioFileName
+                            ? `音源を変更 (${activeProject.audioFileName})`
+                            : '音源 / 動画を入れる'}
+                        </span>
+                        <input
+                          type="file"
+                          accept="audio/*,video/mp4,video/quicktime,.mp3,.wav,.m4a,.mp4,.mov"
+                          onChange={handleBoardAudioUpload}
+                          className="hidden"
+                        />
+                      </label>
+                    </div>
                   </div>
 
                   <AudioRangeTrimmer
@@ -3067,6 +3102,22 @@ export function App() {
                             <Scissors className="w-3.5 h-3.5" />
                             分割
                           </button>
+
+                          {!activeAudioUrl && (
+                            <label
+                              className="cursor-pointer inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-50 dark:hover:bg-zinc-700 font-medium"
+                              title="カット割りを変えずに、この端末の曲ファイルを再生用に紐付けます"
+                            >
+                              <Music className="w-3.5 h-3.5 text-amber-500" />
+                              <span>音源を紐付け</span>
+                              <input
+                                type="file"
+                                accept="audio/*,video/mp4,video/quicktime,.mp3,.wav,.m4a,.mp4,.mov"
+                                onChange={handleAttachAudioOnly}
+                                className="hidden"
+                              />
+                            </label>
+                          )}
                         </div>
 
                         <div className="flex items-center gap-2">
