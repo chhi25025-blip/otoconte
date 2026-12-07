@@ -2,9 +2,11 @@ import { describe, expect, it } from 'vitest';
 import * as THREE from 'three';
 import {
   applyVirtualCameraPose,
+  calibrateGyroQuaternion,
   computeRelativeGyroAngles,
   createDefaultVirtualCameraState,
   deviceOrientationToQuaternion,
+  extractHorizontalYawRad,
   virtualCameraToAdjustment,
 } from '../virtualCamera';
 
@@ -61,6 +63,7 @@ describe('virtualCamera', () => {
       rollRad: 0,
       focalLengthMm: 85,
       distanceScale: 0.7,
+      gyroQuat: null,
     });
     expect(zoomedPanned.fov).toBeLessThan(neutralOut.fov);
     expect(zoomedPanned.lookAt.x).not.toBeCloseTo(basePose.lookAt.x, 2);
@@ -71,7 +74,51 @@ describe('virtualCamera', () => {
     );
   });
 
-  it('clamps virtualCameraToAdjustment fields and omits neutral defaults', () => {
+  it('avoids straight-down gimbal flip and restores level horizon when returning upright', () => {
+    const basePose = {
+      camPos: new THREE.Vector3(0, 1.5, 3),
+      lookAt: new THREE.Vector3(0, 1.4, 0),
+      rollRad: 0,
+      fov: 38,
+    };
+
+    // カメラ起動時にユーザーが少し傾けて持っていた状態 (beta=65°, gamma=15°, alpha=40°)
+    const initialGrip = deviceOrientationToQuaternion(40, 65, 15, 0);
+    const zeroYawRad = extractHorizontalYawRad(initialGrip);
+
+    // 真下(beta=0°)を向いたとき、視線が垂直真下を向き右軸が反転しないこと
+    const straightDownRaw = deviceOrientationToQuaternion(40, 0, 0, 0);
+    const straightDownCalibrated = calibrateGyroQuaternion(
+      zeroYawRad,
+      straightDownRaw
+    );
+    const downPose = applyVirtualCameraPose(basePose, {
+      ...createDefaultVirtualCameraState(35, 1.0),
+      gyroQuat: straightDownCalibrated,
+    });
+    const downFwd = new THREE.Vector3(0, 0, -1).applyQuaternion(
+      downPose.quaternion
+    );
+    expect(downFwd.y).toBeCloseTo(-1, 5);
+    expect(Number.isFinite(downPose.quaternion.x)).toBe(true);
+    expect(Number.isFinite(downPose.quaternion.w)).toBe(true);
+
+    // その後スマホを水平・垂直正面 (beta=90°, gamma=0°) に戻すと、カメラ上方向が世界真上 (0,1,0) に戻ること
+    const uprightRaw = deviceOrientationToQuaternion(40, 90, 0, 0);
+    const uprightCalibrated = calibrateGyroQuaternion(zeroYawRad, uprightRaw);
+    const uprightPose = applyVirtualCameraPose(basePose, {
+      ...createDefaultVirtualCameraState(35, 1.0),
+      gyroQuat: uprightCalibrated,
+    });
+    const uprightUp = new THREE.Vector3(0, 1, 0).applyQuaternion(
+      uprightPose.quaternion
+    );
+    expect(uprightUp.y).toBeCloseTo(1, 5);
+    expect(Math.abs(uprightUp.x)).toBeLessThan(1e-5);
+    expect(Math.abs(uprightPose.rollRad)).toBeLessThan(1e-5);
+  });
+
+  it('clamps virtualCameraToAdjustment fields for both drag and gyroQuat states', () => {
     const neutralAdj = virtualCameraToAdjustment(
       createDefaultVirtualCameraState(35, 1.0),
       undefined,
@@ -86,6 +133,7 @@ describe('virtualCamera', () => {
         rollRad: THREE.MathUtils.degToRad(-40),
         focalLengthMm: 200,
         distanceScale: 3.0,
+        gyroQuat: null,
       },
       { heightOffset: 0.25 },
       35
@@ -98,5 +146,22 @@ describe('virtualCamera', () => {
     expect(extremeAdj.heightOffset).toBe(0.25);
     expect(extremeAdj.azimuthOffsetDeg).toBeGreaterThanOrEqual(-180);
     expect(extremeAdj.azimuthOffsetDeg).toBeLessThanOrEqual(180);
+
+    // gyroQuat設定時にも真下でNaNにならず保存できること
+    const straightDownGyro = calibrateGyroQuaternion(
+      0,
+      deviceOrientationToQuaternion(0, 0, 0, 0)
+    );
+    const downAdj = virtualCameraToAdjustment(
+      {
+        ...createDefaultVirtualCameraState(50, 1.0),
+        gyroQuat: straightDownGyro,
+      },
+      undefined,
+      35
+    );
+    expect(downAdj.focalLengthMm).toBe(50);
+    expect(Number.isFinite(downAdj.tiltOffset)).toBe(true);
+    expect(downAdj.rollOffsetDeg).toBeUndefined();
   });
 });

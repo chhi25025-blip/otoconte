@@ -59,9 +59,10 @@ import {
   VIRTUAL_CAM_MIN_FOCAL_MM,
   VirtualCameraState,
   applyVirtualCameraPose,
-  computeRelativeGyroAngles,
+  calibrateGyroQuaternion,
   createDefaultVirtualCameraState,
   deviceOrientationToQuaternion,
+  extractHorizontalYawRad,
   virtualCameraToAdjustment,
 } from '../utils/virtualCamera';
 
@@ -786,7 +787,7 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
       1.0
     )
   );
-  const gyroZeroQuatRef = useRef<THREE.Quaternion | null>(null);
+  const gyroZeroYawRadRef = useRef<number | null>(null);
   const gyroLatestQuatRef = useRef<THREE.Quaternion | null>(null);
   const finderPointersRef = useRef<Map<number, { x: number; y: number }>>(
     new Map()
@@ -797,7 +798,7 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
   useEffect(() => {
     const nextFocal = getDefaultFocalMm(shot.focalLength || '35mm');
     virtualCamRef.current = createDefaultVirtualCameraState(nextFocal, 1.0);
-    gyroZeroQuatRef.current = null;
+    gyroZeroYawRadRef.current = null;
     gyroLatestQuatRef.current = null;
     finderPointersRef.current.clear();
     finderPinchStartDistRef.current = null;
@@ -831,8 +832,8 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
       );
       gyroLatestQuatRef.current = quat;
 
-      if (!gyroZeroQuatRef.current) {
-        gyroZeroQuatRef.current = quat.clone();
+      if (gyroZeroYawRadRef.current === null) {
+        gyroZeroYawRadRef.current = extractHorizontalYawRad(quat);
       }
 
       if (gyroStatusRef.current !== 'active') {
@@ -840,17 +841,16 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
         setGyroStatus('active');
       }
 
-      const rel = computeRelativeGyroAngles(gyroZeroQuatRef.current, quat);
+      const calibrated = calibrateGyroQuaternion(
+        gyroZeroYawRadRef.current,
+        quat
+      );
       const smooth = 0.35;
-      let dyaw = rel.yawRad - virtualCamRef.current.yawRad;
-      while (dyaw > Math.PI) dyaw -= Math.PI * 2;
-      while (dyaw < -Math.PI) dyaw += Math.PI * 2;
-
-      virtualCamRef.current.yawRad += dyaw * smooth;
-      virtualCamRef.current.pitchRad +=
-        (rel.pitchRad - virtualCamRef.current.pitchRad) * smooth;
-      virtualCamRef.current.rollRad +=
-        (rel.rollRad - virtualCamRef.current.rollRad) * smooth;
+      if (!virtualCamRef.current.gyroQuat) {
+        virtualCamRef.current.gyroQuat = calibrated.clone();
+      } else {
+        virtualCamRef.current.gyroQuat.slerp(calibrated, smooth);
+      }
     };
 
     window.addEventListener('deviceorientation', handleDeviceOrientation);
@@ -1132,10 +1132,6 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
       const virtualPose = isVirtualCamActiveRef.current
         ? applyVirtualCameraPose(pose, virtualCamRef.current)
         : null;
-      const effectiveCamPos = virtualPose ? virtualPose.camPos : pose.camPos;
-      const effectiveLookAt = virtualPose ? virtualPose.lookAt : pose.lookAt;
-      const effectiveRollRad = virtualPose ? virtualPose.rollRad : pose.rollRad;
-      const effectiveFov = virtualPose ? virtualPose.fov : pose.fov;
 
       uiSyncCounter++;
       if (!advanceClock || uiSyncCounter % 3 === 0) {
@@ -1172,14 +1168,20 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
           engine.baseActorZ + pose.actorWalkZ * actorForwardSign;
       }
 
-      engine.shotCamera.position.copy(effectiveCamPos);
-      engine.shotCamera.up.set(
-        Math.sin(effectiveRollRad),
-        Math.cos(effectiveRollRad),
-        0
-      );
-      engine.shotCamera.lookAt(effectiveLookAt);
-      engine.shotCamera.fov = effectiveFov;
+      if (virtualPose) {
+        engine.shotCamera.position.copy(virtualPose.camPos);
+        engine.shotCamera.quaternion.copy(virtualPose.quaternion);
+        engine.shotCamera.fov = virtualPose.fov;
+      } else {
+        engine.shotCamera.position.copy(pose.camPos);
+        engine.shotCamera.up.set(
+          Math.sin(pose.rollRad),
+          Math.cos(pose.rollRad),
+          0
+        );
+        engine.shotCamera.lookAt(pose.lookAt);
+        engine.shotCamera.fov = pose.fov;
+      }
       engine.shotCamera.aspect =
         params.aspectRatio === '16:9' ? 16 / 9 : 9 / 16;
       engine.shotCamera.updateProjectionMatrix();
@@ -1498,8 +1500,9 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
       setIsVirtualCamActive(false);
       gyroStatusRef.current = 'idle';
       setGyroStatus('idle');
-      gyroZeroQuatRef.current = null;
+      gyroZeroYawRadRef.current = null;
       gyroLatestQuatRef.current = null;
+      virtualCamRef.current.gyroQuat = null;
       finderPointersRef.current.clear();
       finderPinchStartDistRef.current = null;
       return;
@@ -1528,7 +1531,7 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
       cameraAdjustRef.current?.focalLengthMm ??
       getDefaultFocalMm(shot.focalLength || '35mm');
     virtualCamRef.current = createDefaultVirtualCameraState(initFocal, 1.0);
-    gyroZeroQuatRef.current = null;
+    gyroZeroYawRadRef.current = null;
     gyroLatestQuatRef.current = null;
     finderPointersRef.current.clear();
     finderPinchStartDistRef.current = null;
@@ -1542,12 +1545,16 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
   };
 
   const handleResetVirtualCamCenter = () => {
-    gyroZeroQuatRef.current = gyroLatestQuatRef.current
-      ? gyroLatestQuatRef.current.clone()
-      : null;
+    const latest = gyroLatestQuatRef.current;
+    const nextZeroYaw = latest ? extractHorizontalYawRad(latest) : null;
+    gyroZeroYawRadRef.current = nextZeroYaw;
     virtualCamRef.current.yawRad = 0;
     virtualCamRef.current.pitchRad = 0;
     virtualCamRef.current.rollRad = 0;
+    virtualCamRef.current.gyroQuat =
+      latest && nextZeroYaw !== null
+        ? calibrateGyroQuaternion(nextZeroYaw, latest)
+        : null;
   };
 
   const handleChangeVcamFocal = (mm: number) => {
@@ -1581,13 +1588,18 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
     onUpdateCameraAdjust(shot.id, cleaned);
 
     // 保存後の二重適用を防ぐため相対ズレをゼロリセット
-    virtualCamRef.current = createDefaultVirtualCameraState(
+    const nextState = createDefaultVirtualCameraState(
       virtualCamRef.current.focalLengthMm,
       1.0
     );
-    gyroZeroQuatRef.current = gyroLatestQuatRef.current
-      ? gyroLatestQuatRef.current.clone()
-      : null;
+    const latest = gyroLatestQuatRef.current;
+    const nextZeroYaw = latest ? extractHorizontalYawRad(latest) : null;
+    gyroZeroYawRadRef.current = nextZeroYaw;
+    nextState.gyroQuat =
+      latest && nextZeroYaw !== null
+        ? calibrateGyroQuaternion(nextZeroYaw, latest)
+        : null;
+    virtualCamRef.current = nextState;
     setVcamDistScale(1.0);
     setVcamSavedNotice(true);
     window.setTimeout(() => setVcamSavedNotice(false), 2000);

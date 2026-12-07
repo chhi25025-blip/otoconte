@@ -14,6 +14,8 @@ export interface VirtualCameraState {
   rollRad: number;
   focalLengthMm: number;
   distanceScale: number;
+  /** ジャイロ連動時のキャリブレーション済みクォータニオン（ドラッグ操作時はnull） */
+  gyroQuat: THREE.Quaternion | null;
 }
 
 export interface VirtualCameraPoseInput {
@@ -26,12 +28,14 @@ export interface VirtualCameraPoseInput {
 export interface VirtualCameraPoseOutput {
   camPos: THREE.Vector3;
   lookAt: THREE.Vector3;
+  quaternion: THREE.Quaternion;
   rollRad: number;
   fov: number;
   focalLengthMm: number;
 }
 
 const WORLD_UP = new THREE.Vector3(0, 1, 0);
+const X_AXIS = new THREE.Vector3(1, 0, 0);
 const Z_AXIS = new THREE.Vector3(0, 0, 1);
 const CAMERA_BACK_QUAT = new THREE.Quaternion(-Math.SQRT1_2, 0, 0, Math.SQRT1_2);
 
@@ -55,6 +59,7 @@ export function createDefaultVirtualCameraState(
       VIRTUAL_CAM_MIN_DIST_SCALE,
       VIRTUAL_CAM_MAX_DIST_SCALE
     ),
+    gyroQuat: null,
   };
 }
 
@@ -86,6 +91,37 @@ export function deviceOrientationToQuaternion(
 }
 
 /**
+ * カメラ姿勢クォータニオンから水平面(XZ)上の向き(Yaw角・rad)を抽出する。
+ * 真下・真上を向いて視線が垂直な場合はカメラ右軸から方位を補完する。
+ */
+export function extractHorizontalYawRad(q: THREE.Quaternion): number {
+  const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(q);
+  if (fwd.x * fwd.x + fwd.z * fwd.z > 1e-4) {
+    return normalizeZero(Math.atan2(-fwd.x, -fwd.z));
+  }
+  const right = new THREE.Vector3(1, 0, 0).applyQuaternion(q);
+  if (right.x * right.x + right.z * right.z > 1e-4) {
+    return normalizeZero(Math.atan2(-right.z, right.x));
+  }
+  return 0;
+}
+
+/**
+ * 水平方位(zeroYawRad)のみを基準合わせし、重力(+Y)基準を保ったまま
+ * ジャイロ姿勢クォータニオンを正面(ワールド-Z)基準へ変換する。
+ */
+export function calibrateGyroQuaternion(
+  zeroYawRad: number,
+  currentQuat: THREE.Quaternion
+): THREE.Quaternion {
+  const safeYaw = Number.isFinite(zeroYawRad) ? zeroYawRad : 0;
+  return new THREE.Quaternion()
+    .setFromAxisAngle(WORLD_UP, -safeYaw)
+    .multiply(currentQuat)
+    .normalize();
+}
+
+/**
  * 正面リセット時の基準姿勢(zeroQuat)に対する現在の相対的なパン・チルト・ロール(rad)を算出する。
  */
 export function computeRelativeGyroAngles(
@@ -106,8 +142,41 @@ export function computeRelativeGyroAngles(
   return { yawRad, pitchRad, rollRad };
 }
 
+function buildLookAtQuaternion(
+  camPos: THREE.Vector3,
+  lookAt: THREE.Vector3,
+  rollRad: number
+): THREE.Quaternion {
+  const safeUp = new THREE.Vector3(
+    Math.sin(rollRad),
+    Math.cos(rollRad),
+    0
+  );
+  const view = new THREE.Vector3().subVectors(lookAt, camPos);
+  if (view.lengthSq() < 1e-8) {
+    return new THREE.Quaternion();
+  }
+  const dir = view.normalize();
+  if (Math.abs(dir.dot(safeUp)) > 0.999) {
+    safeUp.set(0, 0, 1);
+  }
+  const m = new THREE.Matrix4().lookAt(camPos, lookAt, safeUp);
+  return new THREE.Quaternion().setFromRotationMatrix(m).normalize();
+}
+
+function extractRollRelativeToWorldUp(q: THREE.Quaternion): number {
+  const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(q);
+  if (fwd.x * fwd.x + fwd.z * fwd.z <= 1e-4) {
+    return 0;
+  }
+  const right = new THREE.Vector3(1, 0, 0).applyQuaternion(q);
+  const horizRight = new THREE.Vector3().crossVectors(fwd, WORLD_UP).normalize();
+  const horizUp = new THREE.Vector3().crossVectors(horizRight, fwd).normalize();
+  return normalizeZero(-Math.atan2(right.dot(horizUp), right.dot(horizRight)));
+}
+
 /**
- * ベース姿勢(evaluateCameraWorkPoseの結果)にバーチャルカメラの距離・向き・画角・ロールを重畳する。
+ * ベース姿勢(evaluateCameraWorkPoseの結果)にバーチャルカメラの距離・向き・画角・傾きを重畳する。
  */
 export function applyVirtualCameraPose(
   basePose: VirtualCameraPoseInput,
@@ -128,34 +197,80 @@ export function applyVirtualCameraPose(
   const camPos = basePose.lookAt
     .clone()
     .add(offsetFromTarget.multiplyScalar(distScale));
+  const targetDist = Math.max(0.5, camPos.distanceTo(basePose.lookAt));
 
-  const viewVec = basePose.lookAt.clone().sub(camPos);
-  let lookAt = basePose.lookAt.clone();
+  if (state.gyroQuat) {
+    const baseView = basePose.lookAt.clone().sub(basePose.camPos);
+    const baseYawRad =
+      baseView.x * baseView.x + baseView.z * baseView.z > 1e-6
+        ? Math.atan2(-baseView.x, -baseView.z)
+        : 0;
 
-  if (
-    viewVec.lengthSq() > 1e-8 &&
-    (Math.abs(state.yawRad) > 1e-6 || Math.abs(state.pitchRad) > 1e-6)
-  ) {
-    const forward = viewVec.clone().normalize();
-    const right = new THREE.Vector3().crossVectors(forward, WORLD_UP);
-    if (right.lengthSq() < 1e-6) {
-      right.set(1, 0, 0);
-    } else {
-      right.normalize();
-    }
-    const clampedPitch = THREE.MathUtils.clamp(
-      state.pitchRad,
-      -Math.PI * 0.45,
-      Math.PI * 0.45
-    );
-    const rotQuat = new THREE.Quaternion()
-      .setFromAxisAngle(WORLD_UP, state.yawRad)
-      .multiply(new THREE.Quaternion().setFromAxisAngle(right, clampedPitch));
-    lookAt = camPos.clone().add(viewVec.applyQuaternion(rotQuat));
+    const quaternion = new THREE.Quaternion()
+      .setFromAxisAngle(WORLD_UP, baseYawRad)
+      .multiply(state.gyroQuat)
+      .normalize();
+    const lookAt = camPos
+      .clone()
+      .add(new THREE.Vector3(0, 0, -targetDist).applyQuaternion(quaternion));
+    const rollRad = extractRollRelativeToWorldUp(quaternion);
+
+    return {
+      camPos,
+      lookAt,
+      quaternion,
+      rollRad,
+      fov: focalMmToFovDeg(focalLengthMm),
+      focalLengthMm,
+    };
   }
 
+  const clampedBaseRoll = THREE.MathUtils.clamp(
+    basePose.rollRad,
+    -Math.PI * 0.4,
+    Math.PI * 0.4
+  );
+
+  const isDragNeutral =
+    Math.abs(state.yawRad) <= 1e-6 &&
+    Math.abs(state.pitchRad) <= 1e-6 &&
+    Math.abs(state.rollRad) <= 1e-6;
+
+  if (isDragNeutral) {
+    const lookAt = basePose.lookAt.clone();
+    const quaternion = buildLookAtQuaternion(camPos, lookAt, clampedBaseRoll);
+    return {
+      camPos,
+      lookAt,
+      quaternion,
+      rollRad: normalizeZero(clampedBaseRoll),
+      fov: focalMmToFovDeg(focalLengthMm),
+      focalLengthMm,
+    };
+  }
+
+  const baseQuat = buildLookAtQuaternion(
+    camPos,
+    basePose.lookAt,
+    clampedBaseRoll
+  );
+  const clampedPitch = THREE.MathUtils.clamp(
+    state.pitchRad,
+    -Math.PI * 0.45,
+    Math.PI * 0.45
+  );
+  const quaternion = new THREE.Quaternion()
+    .setFromAxisAngle(WORLD_UP, state.yawRad)
+    .multiply(baseQuat)
+    .multiply(new THREE.Quaternion().setFromAxisAngle(X_AXIS, clampedPitch))
+    .multiply(new THREE.Quaternion().setFromAxisAngle(Z_AXIS, -state.rollRad))
+    .normalize();
+
+  const lookAt = camPos
+    .clone()
+    .add(new THREE.Vector3(0, 0, -targetDist).applyQuaternion(quaternion));
   const rollRad = THREE.MathUtils.clamp(
-    basePose.rollRad + state.rollRad,
+    clampedBaseRoll + state.rollRad,
     -Math.PI * 0.4,
     Math.PI * 0.4
   );
@@ -163,6 +278,7 @@ export function applyVirtualCameraPose(
   return {
     camPos,
     lookAt,
+    quaternion,
     rollRad: normalizeZero(rollRad),
     fov: focalMmToFovDeg(focalLengthMm),
     focalLengthMm,
@@ -179,6 +295,17 @@ export function virtualCameraToAdjustment(
   defaultFocalMm?: number
 ): CameraAdjustment {
   const result: CameraAdjustment = {};
+
+  let yawRad = state.yawRad;
+  let pitchRad = state.pitchRad;
+  let rollRad = state.rollRad;
+
+  if (state.gyroQuat) {
+    const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(state.gyroQuat);
+    yawRad = extractHorizontalYawRad(state.gyroQuat);
+    pitchRad = Math.asin(THREE.MathUtils.clamp(fwd.y, -1, 1));
+    rollRad = extractRollRelativeToWorldUp(state.gyroQuat);
+  }
 
   if (
     baseAdjust?.heightOffset !== undefined &&
@@ -201,8 +328,7 @@ export function virtualCameraToAdjustment(
 
   const combinedAzimuth = THREE.MathUtils.clamp(
     Math.round(
-      THREE.MathUtils.radToDeg(state.yawRad) +
-        (baseAdjust?.azimuthOffsetDeg ?? 0)
+      THREE.MathUtils.radToDeg(yawRad) + (baseAdjust?.azimuthOffsetDeg ?? 0)
     ),
     -180,
     180
@@ -212,7 +338,7 @@ export function virtualCameraToAdjustment(
   }
 
   const pitchMeters =
-    Math.tan(THREE.MathUtils.clamp(state.pitchRad, -1.0, 1.0)) * 2.0;
+    Math.tan(THREE.MathUtils.clamp(pitchRad, -1.0, 1.0)) * 2.0;
   const combinedTilt = THREE.MathUtils.clamp(
     pitchMeters + (baseAdjust?.tiltOffset ?? 0),
     -1.2,
@@ -236,8 +362,7 @@ export function virtualCameraToAdjustment(
 
   const combinedRoll = THREE.MathUtils.clamp(
     Math.round(
-      THREE.MathUtils.radToDeg(state.rollRad) +
-        (baseAdjust?.rollOffsetDeg ?? 0)
+      THREE.MathUtils.radToDeg(rollRad) + (baseAdjust?.rollOffsetDeg ?? 0)
     ),
     -25,
     25
