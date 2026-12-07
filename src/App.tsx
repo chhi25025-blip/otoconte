@@ -845,6 +845,111 @@ export function App() {
     getActiveProject: () => activeProject,
     getSelectedShotId: () => selectedShotId,
     getBoardTab: () => boardTab,
+    createProject: (input) => {
+      const safeDuration = Math.max(
+        6,
+        Math.min(180, Number(input.durationSec) || 30)
+      );
+      const rawClimax =
+        input.climaxDropSec !== undefined
+          ? Number(input.climaxDropSec)
+          : Math.round(safeDuration * 0.45 * 2) / 2;
+      const effectiveClimax = Math.min(
+        safeDuration - 2.5,
+        Math.max(2.0, Number.isFinite(rawClimax) ? rawClimax : 13.5)
+      );
+      const curve = input.emotionCurve || 'deepen';
+      const tone = input.tone || 'neutral';
+      const subject = input.subject || '恋人・パートナー';
+      const locationTags =
+        input.locationTags && input.locationTags.length > 0
+          ? input.locationTags
+          : ['海'];
+      const emotions =
+        input.emotions && input.emotions.length > 0
+          ? input.emotions
+          : ['シネマティック'];
+      const peaks = generateSyntheticWaveform(
+        safeDuration,
+        effectiveClimax,
+        curve
+      );
+
+      const genInput: GenerationInput = {
+        title: input.title.trim() || '新規撮影プラン',
+        memo: input.memo,
+        scopeMode: 'single-spot',
+        aspectRatio: input.aspectRatio || '16:9',
+        locationTags,
+        subject,
+        personCount:
+          subject === '風景のみ' || subject === 'モノ・商品'
+            ? undefined
+            : input.personCount ?? (subject === '自分（Vlog）' ? 1 : 2),
+        cameraLenses:
+          input.cameraLenses && input.cameraLenses.length > 0
+            ? input.cameraLenses
+            : undefined,
+        timeOfDay: input.timeOfDay || 'day',
+        songTitle: input.songTitle,
+        durationSec: safeDuration,
+        audioTrimStartSec: 0,
+        audioFullDurationSec: 180,
+        bpm: input.bpm || 96,
+        climaxDropSec: effectiveClimax,
+        emotions,
+        tone,
+        emotionCurve: curve,
+        motionIntensity: input.motionIntensity || 'medium',
+        waveformPeaks: peaks,
+        isAudioDriven: false,
+      };
+
+      const generated = generateAllPatterns(genInput);
+      const chosenKey: PatternKey = input.selectedPattern || 'A';
+      let finalShots = generated[chosenKey].shots;
+      if (input.shots && input.shots.length > 0) {
+        const parsed = parseAiResponseToShots(
+          JSON.stringify(input.shots),
+          finalShots
+        );
+        if (parsed && parsed.length > 0) {
+          finalShots = parsed;
+        }
+      }
+
+      const newId = `proj-${Date.now()}`;
+      const nowIso = new Date().toISOString();
+      const newProject: Project = {
+        id: newId,
+        ...genInput,
+        selectedPattern: chosenKey,
+        patterns: {
+          A: chosenKey === 'A' ? finalShots : generated.A.shots,
+          B: chosenKey === 'B' ? finalShots : generated.B.shots,
+          C: chosenKey === 'C' ? finalShots : generated.C.shots,
+        },
+        shots: finalShots,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+
+      setProjects((prev) => [newProject, ...prev]);
+      setActiveProjectId(newId);
+      setSelectedShotId(newProject.shots[0]?.id || null);
+      setPlayheadSec(0);
+      setIsTimelinePlaying(false);
+      setBoardTab('compose');
+      setScreen('board');
+      triggerNotice(`WebMCP から「${newProject.title}」を作成しました`);
+
+      return {
+        ok: true,
+        message: `新規プラン「${newProject.title}」（${safeDuration}s / 全${finalShots.length}カット）を作成しました`,
+        projectId: newId,
+        shotCount: finalShots.length,
+      };
+    },
     updateShotByIndex: (shotIndex1Based, patch) => {
       if (!activeProject) return { ok: false, message: 'プロジェクトが開かれていません' };
       const idx = shotIndex1Based - 1;
@@ -1040,6 +1145,7 @@ export function App() {
       getActiveProject: () => webMcpHandlersRef.current!.getActiveProject(),
       getSelectedShotId: () => webMcpHandlersRef.current!.getSelectedShotId(),
       getBoardTab: () => webMcpHandlersRef.current!.getBoardTab(),
+      createProject: (input) => webMcpHandlersRef.current!.createProject(input),
       updateShotByIndex: (idx, patch) =>
         webMcpHandlersRef.current!.updateShotByIndex(idx, patch),
       swapShotByIndex: (idx) =>

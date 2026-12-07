@@ -21,6 +21,12 @@ describe('OtoConte WebMCP integration', () => {
       getActiveProject: () => sample,
       getSelectedShotId: () => sample.shots[0].id,
       getBoardTab: () => currentTab,
+      createProject: vi.fn((input) => ({
+        ok: true,
+        message: `created ${input.title}`,
+        projectId: 'proj-created',
+        shotCount: 6,
+      })),
       updateShotByIndex: vi.fn((idx, patch) => ({
         ok: true,
         message: `updated #${idx} ${JSON.stringify(patch)}`,
@@ -59,11 +65,12 @@ describe('OtoConte WebMCP integration', () => {
     expect(getModelContext()).toBeNull();
     const res = registerOtoConteWebMcpTools(createMockHandlers());
     expect(res.supported).toBe(false);
-    expect(res.toolNames.length).toBe(8);
+    expect(res.toolNames.length).toBe(9);
+    expect(res.toolNames).toContain('create_project');
     expect(() => res.cleanup()).not.toThrow();
   });
 
-  it('registers all 8 tools on document.modelContext, executes them, and unregisters on cleanup', async () => {
+  it('registers all 9 tools on document.modelContext, executes them, and unregisters on cleanup', async () => {
     const registered = new Map<string, WebMcpToolDefinition>();
     const unregisterSpy = vi.fn((name: string) => {
       registered.delete(name);
@@ -83,10 +90,33 @@ describe('OtoConte WebMCP integration', () => {
     const res = registerOtoConteWebMcpTools(handlers);
 
     expect(res.supported).toBe(true);
-    expect(registered.size).toBe(8);
+    expect(registered.size).toBe(9);
+    expect(registered.has('create_project')).toBe(true);
     expect(registered.has('get_storyboard')).toBe(true);
     expect(registered.has('update_shot')).toBe(true);
     expect(registered.has('regenerate_storyboard')).toBe(true);
+
+    // create_project の実行確認
+    const createOutput = await registered.get('create_project')!.execute({
+      title: '軽井沢の夕方Vlog',
+      locationTags: ['山・高原'],
+      timeOfDay: 'sunset',
+      cameraLenses: [{ minMm: 70, maxMm: 24 }],
+      durationSec: 25,
+    });
+    const parsedCreate = JSON.parse(createOutput.content[0].text);
+    expect(parsedCreate.ok).toBe(true);
+    expect(handlers.createProject).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: '軽井沢の夕方Vlog',
+        locationTags: ['山・高原'],
+        timeOfDay: 'sunset',
+        cameraLenses: [
+          { id: 'lens-24-70-0', minMm: 24, maxMm: 70, label: '24-70mm' },
+        ],
+        durationSec: 25,
+      })
+    );
 
     // get_storyboard の実行確認
     const boardOutput = await registered.get('get_storyboard')!.execute({});
@@ -107,7 +137,7 @@ describe('OtoConte WebMCP integration', () => {
 
     // クリーンアップで全ツール解除されること
     res.cleanup();
-    expect(unregisterSpy).toHaveBeenCalledTimes(8);
+    expect(unregisterSpy).toHaveBeenCalledTimes(9);
     expect(registered.size).toBe(0);
   });
 
@@ -120,6 +150,6 @@ describe('OtoConte WebMCP integration', () => {
 
     const res = registerOtoConteWebMcpTools(createMockHandlers());
     expect(res.supported).toBe(true);
-    expect(registerSpy).toHaveBeenCalledTimes(8);
+    expect(registerSpy).toHaveBeenCalledTimes(9);
   });
 });

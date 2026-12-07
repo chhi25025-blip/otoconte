@@ -1,12 +1,18 @@
 import {
+  AspectRatio,
   CameraAdjustment,
   CameraAngleType,
+  CameraLensSpec,
+  EmotionCurveType,
   FocalLengthOption,
   MotionIntensity,
   PatternKey,
+  PersonCountMode,
   Project,
   ShotSize,
   SubjectOrientation,
+  TimeOfDay,
+  ToneType,
 } from '../types';
 
 export type BoardTab = 'audio' | 'compose' | 'shoot';
@@ -38,10 +44,37 @@ export interface WebMcpRegistrationResult {
   cleanup: () => void;
 }
 
+export interface WebMcpCreateProjectInput {
+  title: string;
+  memo?: string;
+  aspectRatio?: AspectRatio;
+  locationTags?: string[];
+  subject?: string;
+  personCount?: PersonCountMode;
+  cameraLenses?: CameraLensSpec[];
+  timeOfDay?: TimeOfDay;
+  songTitle?: string;
+  durationSec?: number;
+  climaxDropSec?: number;
+  bpm?: number;
+  emotions?: string[];
+  tone?: ToneType;
+  emotionCurve?: EmotionCurveType;
+  motionIntensity?: MotionIntensity;
+  selectedPattern?: PatternKey;
+  shots?: unknown[];
+}
+
 export interface WebMcpHandlers {
   getActiveProject: () => Project | null;
   getSelectedShotId: () => string | null;
   getBoardTab: () => BoardTab;
+  createProject: (input: WebMcpCreateProjectInput) => {
+    ok: boolean;
+    message: string;
+    projectId?: string;
+    shotCount?: number;
+  };
   updateShotByIndex: (
     shotIndex1Based: number,
     patch: Partial<{
@@ -104,12 +137,205 @@ function textResult(data: unknown): WebMcpToolResponse {
 }
 
 /**
- * オトコンテの全8操作ツールを構築し、対応ブラウザの WebMCP に登録する
+ * オトコンテの全9操作ツールを構築し、対応ブラウザの WebMCP に登録する
  */
 export function registerOtoConteWebMcpTools(
   handlers: WebMcpHandlers
 ): WebMcpRegistrationResult {
   const tools: WebMcpToolDefinition[] = [
+    {
+      name: 'create_project',
+      description:
+        'プロジェクトが0の状態やホーム画面からでも、タイトル・場所・時間帯・被写体・人数・所持レンズ・情緒・尺などの希望を指定して新規撮影プランを自動生成し、ボード画面を開きます。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          title: { type: 'string', description: '撮影プランのタイトル' },
+          memo: { type: 'string', description: '企画メモや補足（任意）' },
+          aspectRatio: { type: 'string', enum: ['16:9', '9:16'] },
+          locationTags: {
+            type: 'array',
+            items: { type: 'string' },
+            description:
+              '撮影場所タグ例: ["山・高原", "街", "海", "夜景", "神社・お寺", "駅・電車", "カフェ・室内"]',
+          },
+          subject: {
+            type: 'string',
+            description:
+              '主な被写体例: "恋人・パートナー", "友達", "自分（Vlog）", "風景のみ", "モノ・商品"',
+          },
+          personCount: {
+            type: 'number',
+            enum: [1, 2],
+            description: '人物カットの基本人数（1 または 2）',
+          },
+          cameraLenses: {
+            type: 'array',
+            description: '持っていくレンズの焦点距離範囲一覧（任意）',
+            items: {
+              type: 'object',
+              properties: {
+                minMm: { type: 'number' },
+                maxMm: { type: 'number' },
+                label: { type: 'string' },
+              },
+              required: ['minMm', 'maxMm'],
+            },
+          },
+          timeOfDay: {
+            type: 'string',
+            enum: ['morning', 'day', 'sunset', 'night'],
+            description: '撮影する時間帯（朝 / 昼 / 夕方 / 夜）',
+          },
+          songTitle: { type: 'string', description: '使用予定の曲名・メモ（任意）' },
+          durationSec: {
+            type: 'number',
+            description: '使う長さ（秒、6〜180、既定30）',
+          },
+          climaxDropSec: {
+            type: 'number',
+            description: 'サビ頭・盛り上がり開始位置（秒、任意）',
+          },
+          bpm: { type: 'number', description: '曲のBPM（任意）' },
+          emotions: {
+            type: 'array',
+            items: { type: 'string' },
+            description: '情緒キーワード例: ["切ない", "爽快", "シネマティック"]',
+          },
+          tone: {
+            type: 'string',
+            enum: ['bright', 'neutral', 'dark'],
+          },
+          emotionCurve: {
+            type: 'string',
+            enum: ['flat', 'deepen', 'wave', 'light-ending'],
+          },
+          motionIntensity: {
+            type: 'string',
+            enum: ['low', 'medium', 'high'],
+          },
+          selectedPattern: {
+            type: 'string',
+            enum: ['A', 'B', 'C'],
+          },
+          shots: {
+            type: 'array',
+            description:
+              '生成後にこの構成へ差し替えたい場合のカスタムカット配列（任意）',
+          },
+        },
+        required: ['title'],
+      },
+      execute: async (args) => {
+        const title =
+          typeof args.title === 'string' && args.title.trim()
+            ? args.title.trim()
+            : '新規撮影プラン';
+
+        const locationTags = Array.isArray(args.locationTags)
+          ? args.locationTags.filter((t): t is string => typeof t === 'string')
+          : undefined;
+
+        const emotions = Array.isArray(args.emotions)
+          ? args.emotions.filter((e): e is string => typeof e === 'string')
+          : undefined;
+
+        let cameraLenses: CameraLensSpec[] | undefined;
+        if (Array.isArray(args.cameraLenses)) {
+          const cleaned: CameraLensSpec[] = [];
+          for (const raw of args.cameraLenses) {
+            if (!raw || typeof raw !== 'object') continue;
+            const rec = raw as {
+              id?: unknown;
+              minMm?: unknown;
+              maxMm?: unknown;
+              label?: unknown;
+            };
+            const a = Number(rec.minMm);
+            const b = Number(rec.maxMm);
+            if (!Number.isFinite(a) || !Number.isFinite(b) || a <= 0 || b <= 0) {
+              continue;
+            }
+            const minMm = Math.round(Math.min(a, b));
+            const maxMm = Math.round(Math.max(a, b));
+            const id =
+              typeof rec.id === 'string' && rec.id.trim()
+                ? rec.id.trim()
+                : `lens-${minMm}-${maxMm}-${cleaned.length}`;
+            const label =
+              typeof rec.label === 'string' && rec.label.trim()
+                ? rec.label.trim()
+                : minMm === maxMm
+                  ? `${minMm}mm`
+                  : `${minMm}-${maxMm}mm`;
+            cleaned.push({ id, minMm, maxMm, label });
+          }
+          if (cleaned.length > 0) cameraLenses = cleaned;
+        }
+
+        const personCount =
+          args.personCount === 1 || args.personCount === 2
+            ? (args.personCount as PersonCountMode)
+            : undefined;
+
+        const res = handlers.createProject({
+          title,
+          memo: typeof args.memo === 'string' ? args.memo : undefined,
+          aspectRatio:
+            args.aspectRatio === '16:9' || args.aspectRatio === '9:16'
+              ? args.aspectRatio
+              : undefined,
+          locationTags,
+          subject: typeof args.subject === 'string' ? args.subject : undefined,
+          personCount,
+          cameraLenses,
+          timeOfDay:
+            args.timeOfDay === 'morning' ||
+            args.timeOfDay === 'day' ||
+            args.timeOfDay === 'sunset' ||
+            args.timeOfDay === 'night'
+              ? args.timeOfDay
+              : undefined,
+          songTitle:
+            typeof args.songTitle === 'string' ? args.songTitle : undefined,
+          durationSec:
+            args.durationSec !== undefined ? Number(args.durationSec) : undefined,
+          climaxDropSec:
+            args.climaxDropSec !== undefined
+              ? Number(args.climaxDropSec)
+              : undefined,
+          bpm: args.bpm !== undefined ? Number(args.bpm) : undefined,
+          emotions,
+          tone:
+            args.tone === 'bright' ||
+            args.tone === 'neutral' ||
+            args.tone === 'dark'
+              ? args.tone
+              : undefined,
+          emotionCurve:
+            args.emotionCurve === 'flat' ||
+            args.emotionCurve === 'deepen' ||
+            args.emotionCurve === 'wave' ||
+            args.emotionCurve === 'light-ending'
+              ? args.emotionCurve
+              : undefined,
+          motionIntensity:
+            args.motionIntensity === 'low' ||
+            args.motionIntensity === 'medium' ||
+            args.motionIntensity === 'high'
+              ? args.motionIntensity
+              : undefined,
+          selectedPattern:
+            args.selectedPattern === 'A' ||
+            args.selectedPattern === 'B' ||
+            args.selectedPattern === 'C'
+              ? args.selectedPattern
+              : undefined,
+          shots: Array.isArray(args.shots) ? args.shots : undefined,
+        });
+        return textResult(res);
+      },
+    },
     {
       name: 'get_storyboard',
       description:
@@ -154,6 +380,11 @@ export function registerOtoConteWebMcpTools(
             id: proj.id,
             title: proj.title,
             aspectRatio: proj.aspectRatio,
+            locationTags: proj.locationTags,
+            subject: proj.subject,
+            personCount: proj.personCount ?? null,
+            cameraLenses: proj.cameraLenses ?? [],
+            timeOfDay: proj.timeOfDay ?? 'day',
             durationSec: proj.durationSec,
             audioTrimStartSec: proj.audioTrimStartSec ?? 0,
             climaxDropSec: proj.climaxDropSec ?? null,
@@ -232,6 +463,8 @@ export function registerOtoConteWebMcpTools(
               'zoom-out',
               'pedestal-down',
               'whip-pan',
+              'handheld',
+              'dolly-zoom',
             ],
           },
           cameraAdjust: {

@@ -3,12 +3,15 @@ import * as THREE from 'three';
 import {
   BookmarkPlus,
   Camera,
+  Check,
+  Crosshair,
   Eye,
   Minimize2,
   Pause,
   Play,
   RotateCcw,
   SlidersHorizontal,
+  Smartphone,
   Users,
 } from 'lucide-react';
 import {
@@ -48,6 +51,19 @@ import {
   resolveLocationBackdrop,
   resolveTimeOfDay,
 } from '../utils/studio3dScene';
+import {
+  VIRTUAL_CAM_FOCAL_PRESETS,
+  VIRTUAL_CAM_MAX_DIST_SCALE,
+  VIRTUAL_CAM_MAX_FOCAL_MM,
+  VIRTUAL_CAM_MIN_DIST_SCALE,
+  VIRTUAL_CAM_MIN_FOCAL_MM,
+  VirtualCameraState,
+  applyVirtualCameraPose,
+  computeRelativeGyroAngles,
+  createDefaultVirtualCameraState,
+  deviceOrientationToQuaternion,
+  virtualCameraToAdjustment,
+} from '../utils/virtualCamera';
 
 interface CameraWorkStudio3DProps {
   shot: PlannedShot;
@@ -752,6 +768,97 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
     speedRef.current = speedMultiplier;
   }, [speedMultiplier]);
 
+  type GyroStatus = 'idle' | 'active' | 'denied' | 'fallback';
+
+  const [isVirtualCamActive, setIsVirtualCamActive] = useState(false);
+  const [gyroStatus, setGyroStatus] = useState<GyroStatus>('idle');
+  const [vcamFocalMm, setVcamFocalMm] = useState<number>(() =>
+    getDefaultFocalMm(shot.focalLength || '35mm')
+  );
+  const [vcamDistScale, setVcamDistScale] = useState<number>(1.0);
+  const [vcamSavedNotice, setVcamSavedNotice] = useState(false);
+
+  const isVirtualCamActiveRef = useRef(false);
+  const gyroStatusRef = useRef<GyroStatus>('idle');
+  const virtualCamRef = useRef<VirtualCameraState>(
+    createDefaultVirtualCameraState(
+      getDefaultFocalMm(shot.focalLength || '35mm'),
+      1.0
+    )
+  );
+  const gyroZeroQuatRef = useRef<THREE.Quaternion | null>(null);
+  const gyroLatestQuatRef = useRef<THREE.Quaternion | null>(null);
+  const finderPointersRef = useRef<Map<number, { x: number; y: number }>>(
+    new Map()
+  );
+  const finderPinchStartDistRef = useRef<number | null>(null);
+  const finderPinchStartFocalRef = useRef<number>(35);
+
+  useEffect(() => {
+    const nextFocal = getDefaultFocalMm(shot.focalLength || '35mm');
+    virtualCamRef.current = createDefaultVirtualCameraState(nextFocal, 1.0);
+    gyroZeroQuatRef.current = null;
+    gyroLatestQuatRef.current = null;
+    finderPointersRef.current.clear();
+    finderPinchStartDistRef.current = null;
+    isVirtualCamActiveRef.current = false;
+    gyroStatusRef.current = 'idle';
+    setIsVirtualCamActive(false);
+    setGyroStatus('idle');
+    setVcamFocalMm(nextFocal);
+    setVcamDistScale(1.0);
+    setVcamSavedNotice(false);
+  }, [shot.id, shot.focalLength]);
+
+  useEffect(() => {
+    if (!isVirtualCamActive || gyroStatus === 'denied') return;
+
+    const handleDeviceOrientation = (e: DeviceOrientationEvent) => {
+      if (e.alpha === null || e.beta === null || e.gamma === null) return;
+      const screenAngle =
+        typeof window.screen?.orientation?.angle === 'number'
+          ? window.screen.orientation.angle
+          : typeof (window as unknown as { orientation?: number }).orientation ===
+              'number'
+            ? ((window as unknown as { orientation?: number }).orientation ?? 0)
+            : 0;
+
+      const quat = deviceOrientationToQuaternion(
+        e.alpha,
+        e.beta,
+        e.gamma,
+        screenAngle
+      );
+      gyroLatestQuatRef.current = quat;
+
+      if (!gyroZeroQuatRef.current) {
+        gyroZeroQuatRef.current = quat.clone();
+      }
+
+      if (gyroStatusRef.current !== 'active') {
+        gyroStatusRef.current = 'active';
+        setGyroStatus('active');
+      }
+
+      const rel = computeRelativeGyroAngles(gyroZeroQuatRef.current, quat);
+      const smooth = 0.35;
+      let dyaw = rel.yawRad - virtualCamRef.current.yawRad;
+      while (dyaw > Math.PI) dyaw -= Math.PI * 2;
+      while (dyaw < -Math.PI) dyaw += Math.PI * 2;
+
+      virtualCamRef.current.yawRad += dyaw * smooth;
+      virtualCamRef.current.pitchRad +=
+        (rel.pitchRad - virtualCamRef.current.pitchRad) * smooth;
+      virtualCamRef.current.rollRad +=
+        (rel.rollRad - virtualCamRef.current.rollRad) * smooth;
+    };
+
+    window.addEventListener('deviceorientation', handleDeviceOrientation);
+    return () => {
+      window.removeEventListener('deviceorientation', handleDeviceOrientation);
+    };
+  }, [isVirtualCamActive, gyroStatus]);
+
   interface RenderParams {
     shot: PlannedShot;
     stageType: StageSceneType;
@@ -1022,11 +1129,22 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
         params.isTwoPerson,
         cameraAdjustRef.current
       );
+      const virtualPose = isVirtualCamActiveRef.current
+        ? applyVirtualCameraPose(pose, virtualCamRef.current)
+        : null;
+      const effectiveCamPos = virtualPose ? virtualPose.camPos : pose.camPos;
+      const effectiveLookAt = virtualPose ? virtualPose.lookAt : pose.lookAt;
+      const effectiveRollRad = virtualPose ? virtualPose.rollRad : pose.rollRad;
+      const effectiveFov = virtualPose ? virtualPose.fov : pose.fov;
 
       uiSyncCounter++;
       if (!advanceClock || uiSyncCounter % 3 === 0) {
         setProgress(p);
-        setFocalLabel(pose.focalLabel);
+        setFocalLabel(
+          virtualPose
+            ? `${virtualPose.focalLengthMm}mm (バーチャル)`
+            : pose.focalLabel
+        );
       }
 
       const actorForwardSign = params.faceBackdrop ? -1 : 1;
@@ -1054,10 +1172,14 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
           engine.baseActorZ + pose.actorWalkZ * actorForwardSign;
       }
 
-      engine.shotCamera.position.copy(pose.camPos);
-      engine.shotCamera.up.set(Math.sin(pose.rollRad), Math.cos(pose.rollRad), 0);
-      engine.shotCamera.lookAt(pose.lookAt);
-      engine.shotCamera.fov = pose.fov;
+      engine.shotCamera.position.copy(effectiveCamPos);
+      engine.shotCamera.up.set(
+        Math.sin(effectiveRollRad),
+        Math.cos(effectiveRollRad),
+        0
+      );
+      engine.shotCamera.lookAt(effectiveLookAt);
+      engine.shotCamera.fov = effectiveFov;
       engine.shotCamera.aspect =
         params.aspectRatio === '16:9' ? 16 / 9 : 9 / 16;
       engine.shotCamera.updateProjectionMatrix();
@@ -1370,6 +1492,170 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
     setProgress(0);
   };
 
+  const handleToggleVirtualCam = async () => {
+    if (isVirtualCamActiveRef.current) {
+      isVirtualCamActiveRef.current = false;
+      setIsVirtualCamActive(false);
+      gyroStatusRef.current = 'idle';
+      setGyroStatus('idle');
+      gyroZeroQuatRef.current = null;
+      gyroLatestQuatRef.current = null;
+      finderPointersRef.current.clear();
+      finderPinchStartDistRef.current = null;
+      return;
+    }
+
+    let nextGyroStatus: GyroStatus = 'fallback';
+    const DevOrient =
+      typeof window !== 'undefined'
+        ? (window.DeviceOrientationEvent as unknown as
+            | {
+                requestPermission?: () => Promise<'granted' | 'denied' | string>;
+              }
+            | undefined)
+        : undefined;
+
+    if (DevOrient && typeof DevOrient.requestPermission === 'function') {
+      try {
+        const permission = await DevOrient.requestPermission();
+        nextGyroStatus = permission === 'granted' ? 'active' : 'denied';
+      } catch {
+        nextGyroStatus = 'denied';
+      }
+    }
+
+    const initFocal =
+      cameraAdjustRef.current?.focalLengthMm ??
+      getDefaultFocalMm(shot.focalLength || '35mm');
+    virtualCamRef.current = createDefaultVirtualCameraState(initFocal, 1.0);
+    gyroZeroQuatRef.current = null;
+    gyroLatestQuatRef.current = null;
+    finderPointersRef.current.clear();
+    finderPinchStartDistRef.current = null;
+    setVcamFocalMm(initFocal);
+    setVcamDistScale(1.0);
+    setVcamSavedNotice(false);
+    gyroStatusRef.current = nextGyroStatus;
+    setGyroStatus(nextGyroStatus);
+    isVirtualCamActiveRef.current = true;
+    setIsVirtualCamActive(true);
+  };
+
+  const handleResetVirtualCamCenter = () => {
+    gyroZeroQuatRef.current = gyroLatestQuatRef.current
+      ? gyroLatestQuatRef.current.clone()
+      : null;
+    virtualCamRef.current.yawRad = 0;
+    virtualCamRef.current.pitchRad = 0;
+    virtualCamRef.current.rollRad = 0;
+  };
+
+  const handleChangeVcamFocal = (mm: number) => {
+    const clamped = Math.round(
+      THREE.MathUtils.clamp(mm, VIRTUAL_CAM_MIN_FOCAL_MM, VIRTUAL_CAM_MAX_FOCAL_MM)
+    );
+    virtualCamRef.current.focalLengthMm = clamped;
+    setVcamFocalMm(clamped);
+  };
+
+  const handleChangeVcamDistance = (scale: number) => {
+    const clamped = THREE.MathUtils.clamp(
+      scale,
+      VIRTUAL_CAM_MIN_DIST_SCALE,
+      VIRTUAL_CAM_MAX_DIST_SCALE
+    );
+    virtualCamRef.current.distanceScale = clamped;
+    setVcamDistScale(clamped);
+  };
+
+  const handleSaveVirtualCamPose = () => {
+    if (!onUpdateCameraAdjust) return;
+    const rawSaved = virtualCameraToAdjustment(
+      virtualCamRef.current,
+      cameraAdjustRef.current,
+      getDefaultFocalMm(shot.focalLength || '35mm')
+    );
+    const cleaned = Object.keys(rawSaved).length > 0 ? rawSaved : undefined;
+    cameraAdjustRef.current = cleaned;
+    setLocalAdjust(cleaned);
+    onUpdateCameraAdjust(shot.id, cleaned);
+
+    // 保存後の二重適用を防ぐため相対ズレをゼロリセット
+    virtualCamRef.current = createDefaultVirtualCameraState(
+      virtualCamRef.current.focalLengthMm,
+      1.0
+    );
+    gyroZeroQuatRef.current = gyroLatestQuatRef.current
+      ? gyroLatestQuatRef.current.clone()
+      : null;
+    setVcamDistScale(1.0);
+    setVcamSavedNotice(true);
+    window.setTimeout(() => setVcamSavedNotice(false), 2000);
+  };
+
+  const handleFinderPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!isVirtualCamActiveRef.current) return;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    finderPointersRef.current.set(e.pointerId, {
+      x: e.clientX,
+      y: e.clientY,
+    });
+    if (finderPointersRef.current.size === 2) {
+      const pts = Array.from(finderPointersRef.current.values());
+      finderPinchStartDistRef.current = Math.hypot(
+        pts[0].x - pts[1].x,
+        pts[0].y - pts[1].y
+      );
+      finderPinchStartFocalRef.current = virtualCamRef.current.focalLengthMm;
+    }
+  };
+
+  const handleFinderPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!isVirtualCamActiveRef.current) return;
+    const prev = finderPointersRef.current.get(e.pointerId);
+    if (!prev) return;
+    const dx = e.clientX - prev.x;
+    const dy = e.clientY - prev.y;
+    finderPointersRef.current.set(e.pointerId, {
+      x: e.clientX,
+      y: e.clientY,
+    });
+
+    if (
+      finderPointersRef.current.size === 2 &&
+      finderPinchStartDistRef.current !== null
+    ) {
+      const pts = Array.from(finderPointersRef.current.values());
+      const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+      const scale = dist / Math.max(12, finderPinchStartDistRef.current);
+      handleChangeVcamFocal(finderPinchStartFocalRef.current * scale);
+      return;
+    }
+
+    if (
+      finderPointersRef.current.size === 1 &&
+      gyroStatusRef.current !== 'active'
+    ) {
+      virtualCamRef.current.yawRad = THREE.MathUtils.clamp(
+        virtualCamRef.current.yawRad + dx * 0.006,
+        -Math.PI,
+        Math.PI
+      );
+      virtualCamRef.current.pitchRad = THREE.MathUtils.clamp(
+        virtualCamRef.current.pitchRad - dy * 0.005,
+        -Math.PI * 0.4,
+        Math.PI * 0.4
+      );
+    }
+  };
+
+  const handleFinderPointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    finderPointersRef.current.delete(e.pointerId);
+    if (finderPointersRef.current.size < 2) {
+      finderPinchStartDistRef.current = null;
+    }
+  };
+
   const defaultFocalMm = getDefaultFocalMm(shot.focalLength || '35mm');
   const activeDist = localAdjust?.distanceScale ?? 1.0;
   const activeHeight = localAdjust?.heightOffset ?? 0;
@@ -1519,6 +1805,20 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
 
           <button
             type="button"
+            onClick={handleToggleVirtualCam}
+            aria-pressed={isVirtualCamActive}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium transition shrink-0 ${
+              isVirtualCamActive
+                ? 'bg-amber-500 text-zinc-950 shadow-sm hover:bg-amber-400'
+                : 'bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-200 dark:hover:bg-zinc-700'
+            }`}
+          >
+            <Smartphone className="w-3.5 h-3.5" />
+            バーチャルカメラ
+          </button>
+
+          <button
+            type="button"
             onClick={() => setIsCompanionFullscreen((v) => !v)}
             className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-200 dark:hover:bg-zinc-700 transition shrink-0 sm:ml-auto"
           >
@@ -1588,17 +1888,143 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
                 aspectRatio === '16:9'
                   ? `${
                       isCompanionFullscreen ? 'max-w-[560px]' : 'max-w-[346px]'
-                    } w-full aspect-video mx-auto relative rounded overflow-hidden border border-amber-500/50`
+                    } w-full aspect-video mx-auto relative rounded overflow-hidden border ${
+                      isVirtualCamActive ? 'border-amber-500 ring-1 ring-amber-400/50' : 'border-amber-500/50'
+                    }`
                   : `${
                       isCompanionFullscreen ? 'h-[320px]' : 'h-[195px]'
-                    } aspect-[9/16] mx-auto relative rounded overflow-hidden border border-amber-500/50`
+                    } aspect-[9/16] mx-auto relative rounded overflow-hidden border ${
+                      isVirtualCamActive ? 'border-amber-500 ring-1 ring-amber-400/50' : 'border-amber-500/50'
+                    }`
               }
             >
-              <canvas ref={finderCanvasRef} className="w-full h-full block" />
+              <canvas
+                ref={finderCanvasRef}
+                onPointerDown={handleFinderPointerDown}
+                onPointerMove={handleFinderPointerMove}
+                onPointerUp={handleFinderPointerUp}
+                onPointerCancel={handleFinderPointerUp}
+                className={`w-full h-full block ${
+                  isVirtualCamActive ? 'touch-none cursor-move' : ''
+                }`}
+              />
             </div>
           </div>
         </div>
       </div>
+
+      {/* バーチャルカメラ操作バー（スマホの傾き / ファインダードラッグ + ズーム） */}
+      {isVirtualCamActive && (
+        <div className="px-4 py-2.5 border-t border-amber-200 dark:border-amber-500/30 bg-amber-50/70 dark:bg-amber-950/20 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs">
+              <span
+                className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full font-medium ${
+                  gyroStatus === 'active'
+                    ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30'
+                    : 'bg-zinc-900/10 dark:bg-zinc-100/10 text-zinc-700 dark:text-zinc-200 border border-zinc-300 dark:border-zinc-700'
+                }`}
+              >
+                <span
+                  className={`w-1.5 h-1.5 rounded-full ${
+                    gyroStatus === 'active'
+                      ? 'bg-emerald-500 animate-pulse'
+                      : 'bg-amber-500'
+                  }`}
+                />
+                {gyroStatus === 'active' ? 'ジャイロ連動中' : 'ドラッグ操作'}
+              </span>
+              <span className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                {gyroStatus === 'active'
+                  ? 'スマホを傾けて向き・ピンチでズーム'
+                  : 'ファインダー上をドラッグで向き調整'}
+              </span>
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={handleResetVirtualCamCenter}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-700 transition"
+              >
+                <Crosshair className="w-3.5 h-3.5" />
+                正面リセット
+              </button>
+              {onUpdateCameraAdjust && (
+                <button
+                  type="button"
+                  onClick={handleSaveVirtualCamPose}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium transition ${
+                    vcamSavedNotice
+                      ? 'bg-emerald-600 text-white'
+                      : 'bg-zinc-900 dark:bg-amber-500 text-white dark:text-zinc-950 hover:opacity-90'
+                  }`}
+                >
+                  <Check className="w-3.5 h-3.5" />
+                  {vcamSavedNotice ? '保存しました' : 'この構図を保存'}
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs">
+            <div className="flex items-center gap-1">
+              {VIRTUAL_CAM_FOCAL_PRESETS.map((mm) => (
+                <button
+                  key={mm}
+                  type="button"
+                  onClick={() => handleChangeVcamFocal(mm)}
+                  className={`px-2 py-0.5 rounded text-[11px] font-mono transition ${
+                    vcamFocalMm === mm
+                      ? 'bg-zinc-900 dark:bg-amber-500 text-white dark:text-zinc-950 font-semibold'
+                      : 'bg-white dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300 border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-700'
+                  }`}
+                >
+                  {mm}mm
+                </button>
+              ))}
+            </div>
+
+            <label className="flex items-center gap-2 min-w-[160px] flex-1">
+              <span className="text-zinc-600 dark:text-zinc-300 shrink-0">
+                ズーム
+              </span>
+              <input
+                type="range"
+                min={VIRTUAL_CAM_MIN_FOCAL_MM}
+                max={VIRTUAL_CAM_MAX_FOCAL_MM}
+                step={1}
+                value={vcamFocalMm}
+                onChange={(e) => handleChangeVcamFocal(Number(e.target.value))}
+                className="w-full accent-amber-500 h-1.5"
+              />
+              <span className="font-mono text-[11px] text-zinc-900 dark:text-zinc-100 w-10 text-right tabular-nums">
+                {vcamFocalMm}mm
+              </span>
+            </label>
+
+            <label className="flex items-center gap-2 min-w-[150px] flex-1">
+              <span className="text-zinc-600 dark:text-zinc-300 shrink-0">
+                距離
+              </span>
+              <input
+                type="range"
+                min={VIRTUAL_CAM_MIN_DIST_SCALE}
+                max={VIRTUAL_CAM_MAX_DIST_SCALE}
+                step={0.05}
+                value={vcamDistScale}
+                onChange={(e) =>
+                  handleChangeVcamDistance(Number(e.target.value))
+                }
+                className="w-full accent-amber-500 h-1.5"
+              />
+              <span className="font-mono text-[11px] text-zinc-900 dark:text-zinc-100 w-10 text-right tabular-nums">
+                {vcamDistScale.toFixed(2)}x
+              </span>
+            </label>
+          </div>
+        </div>
+      )}
 
       {/* 折りたたみ式：カメラ位置・画角のスライダー微調整パネル */}
       {showAdjustPanel && onUpdateCameraAdjust && (
