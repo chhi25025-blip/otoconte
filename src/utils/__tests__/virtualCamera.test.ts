@@ -1,12 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import * as THREE from 'three';
 import {
+  VIRTUAL_CAM_MIN_FLOOR_Y,
   applyVirtualCameraPose,
   calibrateGyroQuaternion,
   computeRelativeGyroAngles,
   createDefaultVirtualCameraState,
   deviceOrientationToQuaternion,
   extractHorizontalYawRad,
+  stepVirtualCameraMovement,
   virtualCameraToAdjustment,
 } from '../virtualCamera';
 
@@ -163,5 +165,68 @@ describe('virtualCamera', () => {
     expect(downAdj.focalLengthMm).toBe(50);
     expect(Number.isFinite(downAdj.tiltOffset)).toBe(true);
     expect(downAdj.rollOffsetDeg).toBeUndefined();
+  });
+
+  it('steps horizontal & height movement along camera facing direction and clamps floor height', () => {
+    const baseState = createDefaultVirtualCameraState(35, 1.0);
+    const identityQuat = new THREE.Quaternion();
+
+    // 正面(identity: -Z向き)へ前進(inputY=+1)＋上昇(inputHeight=+1)
+    const forwardStep = stepVirtualCameraMovement(
+      baseState,
+      identityQuat,
+      0,
+      1,
+      1,
+      0.1,
+      2.0,
+      1.0
+    );
+    expect(forwardStep.moveOffsetX).toBeCloseTo(0, 5);
+    expect(forwardStep.moveOffsetZ).toBeCloseTo(-0.2, 5);
+    expect(forwardStep.moveOffsetY).toBeCloseTo(0.1, 5);
+
+    // 左へ90°回転した姿勢(Ry(+90°): -X向き)で前進(inputY=+1)すると -X方向へ進むこと
+    const rotatedLeftQuat = new THREE.Quaternion().setFromAxisAngle(
+      new THREE.Vector3(0, 1, 0),
+      Math.PI / 2
+    );
+    const rotatedForwardStep = stepVirtualCameraMovement(
+      baseState,
+      rotatedLeftQuat,
+      0,
+      1,
+      0,
+      0.1,
+      2.0,
+      1.0
+    );
+    expect(rotatedForwardStep.moveOffsetX).toBeCloseTo(-0.2, 5);
+    expect(Math.abs(rotatedForwardStep.moveOffsetZ)).toBeLessThan(1e-5);
+
+    // 大きく下げても床めり込み防止(>= VIRTUAL_CAM_MIN_FLOOR_Y)が効くこと & 保存時はheightOffsetに反映されること
+    const basePose = {
+      camPos: new THREE.Vector3(0, 0.5, 3),
+      lookAt: new THREE.Vector3(0, 0.5, 0),
+      rollRad: 0,
+      fov: 38,
+    };
+    const lowPose = applyVirtualCameraPose(basePose, {
+      ...baseState,
+      moveOffsetX: 1.0,
+      moveOffsetY: -1.0,
+      moveOffsetZ: -0.5,
+    });
+    expect(lowPose.camPos.y).toBe(VIRTUAL_CAM_MIN_FLOOR_Y);
+    expect(lowPose.camPos.x).toBeCloseTo(1.0, 5);
+    expect(lowPose.camPos.z).toBeCloseTo(2.5, 5);
+    expect(lowPose.lookAt.x).toBeCloseTo(1.0, 5);
+
+    const savedWithHeight = virtualCameraToAdjustment(
+      { ...baseState, moveOffsetY: 0.45 },
+      { heightOffset: 0.2 },
+      35
+    );
+    expect(savedWithHeight.heightOffset).toBe(0.65);
   });
 });

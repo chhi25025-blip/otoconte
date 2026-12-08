@@ -5,6 +5,8 @@ import {
   Box,
   Camera,
   Check,
+  ChevronDown,
+  ChevronUp,
   Crosshair,
   Eye,
   Grid3x3,
@@ -66,6 +68,7 @@ import {
   createDefaultVirtualCameraState,
   deviceOrientationToQuaternion,
   extractHorizontalYawRad,
+  stepVirtualCameraMovement,
   virtualCameraToAdjustment,
 } from '../utils/virtualCamera';
 
@@ -806,6 +809,18 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
   );
   const finderPinchStartDistRef = useRef<number | null>(null);
   const finderPinchStartFocalRef = useRef<number>(35);
+  const vcamMoveInputRef = useRef<{ x: number; y: number; height: number }>({
+    x: 0,
+    y: 0,
+    height: 0,
+  });
+  const joystickPointerIdRef = useRef<number | null>(null);
+  const joystickCenterRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [joystickKnob, setJoystickKnob] = useState<{ x: number; y: number }>({
+    x: 0,
+    y: 0,
+  });
+  const [vcamHeightOffset, setVcamHeightOffset] = useState(0);
 
   useEffect(() => {
     const nextFocal = getDefaultFocalMm(shot.focalLength || '35mm');
@@ -814,14 +829,83 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
     gyroLatestQuatRef.current = null;
     finderPointersRef.current.clear();
     finderPinchStartDistRef.current = null;
+    vcamMoveInputRef.current = { x: 0, y: 0, height: 0 };
+    joystickPointerIdRef.current = null;
     isVirtualCamActiveRef.current = false;
     gyroStatusRef.current = 'idle';
     setIsVirtualCamActive(false);
     setGyroStatus('idle');
     setVcamFocalMm(nextFocal);
     setVcamDistScale(1.0);
+    setVcamHeightOffset(0);
+    setJoystickKnob({ x: 0, y: 0 });
     setVcamSavedNotice(false);
   }, [shot.id, shot.focalLength]);
+
+  useEffect(() => {
+    if (!isVirtualCamActive) {
+      vcamMoveInputRef.current = { x: 0, y: 0, height: 0 };
+      return;
+    }
+
+    const pressed = new Set<string>();
+    const syncKeys = () => {
+      const x = (pressed.has('d') ? 1 : 0) - (pressed.has('a') ? 1 : 0);
+      const y = (pressed.has('w') ? 1 : 0) - (pressed.has('s') ? 1 : 0);
+      const h = (pressed.has('e') ? 1 : 0) - (pressed.has('q') ? 1 : 0);
+      vcamMoveInputRef.current = { x, y, height: h };
+    };
+
+    const isEditableFocused = () => {
+      const el = document.activeElement as HTMLElement | null;
+      if (!el) return false;
+      const tag = el.tagName;
+      return (
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'SELECT' ||
+        el.isContentEditable
+      );
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (isEditableFocused()) return;
+      const key = e.key.toLowerCase();
+      if (
+        key === 'w' ||
+        key === 'a' ||
+        key === 's' ||
+        key === 'd' ||
+        key === 'q' ||
+        key === 'e'
+      ) {
+        pressed.add(key);
+        syncKeys();
+      }
+    };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      const key = e.key.toLowerCase();
+      if (pressed.delete(key)) {
+        syncKeys();
+      }
+    };
+
+    const onBlur = () => {
+      pressed.clear();
+      vcamMoveInputRef.current = { x: 0, y: 0, height: 0 };
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
+      vcamMoveInputRef.current = { x: 0, y: 0, height: 0 };
+    };
+  }, [isVirtualCamActive]);
 
   useEffect(() => {
     if (!isVirtualCamActive || gyroStatus === 'denied') return;
@@ -1132,6 +1216,27 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
         engine.syncTrajectory(params, cameraAdjustRef.current);
       }
 
+      if (isVirtualCamActiveRef.current) {
+        const inp = vcamMoveInputRef.current;
+        if (
+          Math.abs(inp.x) > 0.001 ||
+          Math.abs(inp.y) > 0.001 ||
+          Math.abs(inp.height) > 0.001
+        ) {
+          const nextMove = stepVirtualCameraMovement(
+            virtualCamRef.current,
+            engine.shotCamera.quaternion,
+            inp.x,
+            inp.y,
+            inp.height,
+            dtSec
+          );
+          virtualCamRef.current.moveOffsetX = nextMove.moveOffsetX;
+          virtualCamRef.current.moveOffsetY = nextMove.moveOffsetY;
+          virtualCamRef.current.moveOffsetZ = nextMove.moveOffsetZ;
+        }
+      }
+
       const p = progressRef.current;
       const pose = evaluateCameraWorkPose(
         curShot,
@@ -1153,6 +1258,10 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
             ? `${virtualPose.focalLengthMm}mm (バーチャル)`
             : pose.focalLabel
         );
+        if (isVirtualCamActiveRef.current) {
+          const h = Number((virtualCamRef.current.moveOffsetY ?? 0).toFixed(2));
+          setVcamHeightOffset((prev) => (prev === h ? prev : h));
+        }
       }
 
       const actorForwardSign = params.faceBackdrop ? -1 : 1;
@@ -1519,6 +1628,10 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
       virtualCamRef.current.gyroQuat = null;
       finderPointersRef.current.clear();
       finderPinchStartDistRef.current = null;
+      vcamMoveInputRef.current = { x: 0, y: 0, height: 0 };
+      joystickPointerIdRef.current = null;
+      setJoystickKnob({ x: 0, y: 0 });
+      setVcamHeightOffset(0);
       return;
     }
 
@@ -1549,6 +1662,10 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
     gyroLatestQuatRef.current = null;
     finderPointersRef.current.clear();
     finderPinchStartDistRef.current = null;
+    vcamMoveInputRef.current = { x: 0, y: 0, height: 0 };
+    joystickPointerIdRef.current = null;
+    setJoystickKnob({ x: 0, y: 0 });
+    setVcamHeightOffset(0);
     setVcamFocalMm(initFocal);
     setVcamDistScale(1.0);
     setVcamSavedNotice(false);
@@ -1569,6 +1686,59 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
       latest && nextZeroYaw !== null
         ? calibrateGyroQuaternion(nextZeroYaw, latest)
         : null;
+  };
+
+  const handleResetVirtualCamPosition = () => {
+    virtualCamRef.current.moveOffsetX = 0;
+    virtualCamRef.current.moveOffsetY = 0;
+    virtualCamRef.current.moveOffsetZ = 0;
+    virtualCamRef.current.distanceScale = 1.0;
+    vcamMoveInputRef.current = { x: 0, y: 0, height: 0 };
+    joystickPointerIdRef.current = null;
+    setJoystickKnob({ x: 0, y: 0 });
+    setVcamDistScale(1.0);
+    setVcamHeightOffset(0);
+  };
+
+  const JOYSTICK_MAX_RADIUS = 26;
+
+  const updateJoystickFromClient = (clientX: number, clientY: number) => {
+    const dx = clientX - joystickCenterRef.current.x;
+    const dy = clientY - joystickCenterRef.current.y;
+    const dist = Math.hypot(dx, dy);
+    const ratio = dist > JOYSTICK_MAX_RADIUS ? JOYSTICK_MAX_RADIUS / dist : 1;
+    const clampedX = dx * ratio;
+    const clampedY = dy * ratio;
+    setJoystickKnob({ x: clampedX, y: clampedY });
+    vcamMoveInputRef.current.x = clampedX / JOYSTICK_MAX_RADIUS;
+    vcamMoveInputRef.current.y = -clampedY / JOYSTICK_MAX_RADIUS;
+  };
+
+  const handleJoystickPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.stopPropagation();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    const rect = e.currentTarget.getBoundingClientRect();
+    joystickCenterRef.current = {
+      x: rect.left + rect.width / 2,
+      y: rect.top + rect.height / 2,
+    };
+    joystickPointerIdRef.current = e.pointerId;
+    updateJoystickFromClient(e.clientX, e.clientY);
+  };
+
+  const handleJoystickPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.stopPropagation();
+    if (joystickPointerIdRef.current !== e.pointerId) return;
+    updateJoystickFromClient(e.clientX, e.clientY);
+  };
+
+  const handleJoystickPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.stopPropagation();
+    if (joystickPointerIdRef.current !== e.pointerId) return;
+    joystickPointerIdRef.current = null;
+    setJoystickKnob({ x: 0, y: 0 });
+    vcamMoveInputRef.current.x = 0;
+    vcamMoveInputRef.current.y = 0;
   };
 
   const handleChangeVcamFocal = (mm: number) => {
@@ -1614,6 +1784,10 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
         ? calibrateGyroQuaternion(nextZeroYaw, latest)
         : null;
     virtualCamRef.current = nextState;
+    vcamMoveInputRef.current = { x: 0, y: 0, height: 0 };
+    joystickPointerIdRef.current = null;
+    setJoystickKnob({ x: 0, y: 0 });
+    setVcamHeightOffset(0);
     setVcamDistScale(1.0);
     setVcamSavedNotice(true);
     window.setTimeout(() => setVcamSavedNotice(false), 2000);
@@ -2018,6 +2192,81 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
                   <div className="absolute inset-x-0 top-2/3 h-px bg-white/35" />
                 </div>
               )}
+
+              {isVirtualCamActive && (
+                <>
+                  {/* 左下：親指移動ジョイスティック */}
+                  <div
+                    onPointerDown={handleJoystickPointerDown}
+                    onPointerMove={handleJoystickPointerMove}
+                    onPointerUp={handleJoystickPointerUp}
+                    onPointerCancel={handleJoystickPointerUp}
+                    title="ドラッグでカメラを前後左右に移動（PCはWASD）"
+                    className="absolute bottom-3 left-3 z-20 w-[84px] h-[84px] rounded-full bg-black/35 backdrop-blur-sm border border-white/35 flex items-center justify-center touch-none select-none cursor-grab active:cursor-grabbing"
+                  >
+                    <div className="w-2 h-2 rounded-full bg-white/30 pointer-events-none" />
+                    <div
+                      style={{
+                        transform: `translate(${joystickKnob.x}px, ${joystickKnob.y}px)`,
+                      }}
+                      className="absolute w-9 h-9 rounded-full bg-amber-400/90 border-2 border-white shadow-md pointer-events-none"
+                    />
+                  </div>
+
+                  {/* 右下：カメラ高さ上下ボタン */}
+                  <div
+                    onPointerDown={(e) => e.stopPropagation()}
+                    className="absolute bottom-3 right-3 z-20 flex flex-col items-center gap-1 select-none"
+                  >
+                    <button
+                      type="button"
+                      onPointerDown={(e) => {
+                        e.stopPropagation();
+                        e.currentTarget.setPointerCapture(e.pointerId);
+                        vcamMoveInputRef.current.height = 1;
+                      }}
+                      onPointerUp={(e) => {
+                        e.stopPropagation();
+                        vcamMoveInputRef.current.height = 0;
+                      }}
+                      onPointerCancel={(e) => {
+                        e.stopPropagation();
+                        vcamMoveInputRef.current.height = 0;
+                      }}
+                      aria-label="カメラを高くする"
+                      className="w-9 h-8 rounded-lg bg-black/50 backdrop-blur-sm border border-white/30 text-white hover:bg-black/70 active:bg-amber-500 active:text-zinc-950 flex items-center justify-center touch-none transition"
+                    >
+                      <ChevronUp className="w-4 h-4" />
+                    </button>
+                    <span className="px-1.5 py-0.5 rounded bg-black/55 text-[10px] font-mono tabular-nums text-white pointer-events-none">
+                      {vcamHeightOffset >= 0
+                        ? `+${vcamHeightOffset.toFixed(1)}`
+                        : vcamHeightOffset.toFixed(1)}
+                      m
+                    </span>
+                    <button
+                      type="button"
+                      onPointerDown={(e) => {
+                        e.stopPropagation();
+                        e.currentTarget.setPointerCapture(e.pointerId);
+                        vcamMoveInputRef.current.height = -1;
+                      }}
+                      onPointerUp={(e) => {
+                        e.stopPropagation();
+                        vcamMoveInputRef.current.height = 0;
+                      }}
+                      onPointerCancel={(e) => {
+                        e.stopPropagation();
+                        vcamMoveInputRef.current.height = 0;
+                      }}
+                      aria-label="カメラを低くする"
+                      className="w-9 h-8 rounded-lg bg-black/50 backdrop-blur-sm border border-white/30 text-white hover:bg-black/70 active:bg-amber-500 active:text-zinc-950 flex items-center justify-center touch-none transition"
+                    >
+                      <ChevronDown className="w-4 h-4" />
+                    </button>
+                  </div>
+                </>
+              )}
             </div>
           </div>
         </div>
@@ -2046,12 +2295,12 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
               </span>
               <span className="text-[11px] text-zinc-500 dark:text-zinc-400">
                 {gyroStatus === 'active'
-                  ? 'スマホを傾けて向き・ピンチでズーム'
-                  : 'ファインダー上をドラッグで向き調整'}
+                  ? '傾けて向き · 左下スティックで移動 · ▲▼で高さ'
+                  : 'ドラッグで向き · 左下スティック / WASD・QEで移動'}
               </span>
             </div>
 
-            <div className="flex items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
                 onClick={handleResetVirtualCamCenter}
@@ -2059,6 +2308,14 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
               >
                 <Crosshair className="w-3.5 h-3.5" />
                 正面リセット
+              </button>
+              <button
+                type="button"
+                onClick={handleResetVirtualCamPosition}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-700 transition"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                位置リセット
               </button>
               {allowEditing && onUpdateCameraAdjust && (
                 <button

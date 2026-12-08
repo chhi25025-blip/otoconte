@@ -7,6 +7,10 @@ export const VIRTUAL_CAM_MAX_FOCAL_MM = 105;
 export const VIRTUAL_CAM_MIN_DIST_SCALE = 0.5;
 export const VIRTUAL_CAM_MAX_DIST_SCALE = 1.8;
 export const VIRTUAL_CAM_FOCAL_PRESETS = [16, 24, 35, 50, 85] as const;
+export const VIRTUAL_CAM_MAX_MOVE_XZ = 8.0;
+export const VIRTUAL_CAM_MIN_MOVE_Y = -1.1;
+export const VIRTUAL_CAM_MAX_MOVE_Y = 2.5;
+export const VIRTUAL_CAM_MIN_FLOOR_Y = 0.15;
 
 export interface VirtualCameraState {
   yawRad: number;
@@ -16,6 +20,9 @@ export interface VirtualCameraState {
   distanceScale: number;
   /** ジャイロ連動時のキャリブレーション済みクォータニオン（ドラッグ操作時はnull） */
   gyroQuat: THREE.Quaternion | null;
+  moveOffsetX?: number;
+  moveOffsetY?: number;
+  moveOffsetZ?: number;
 }
 
 export interface VirtualCameraPoseInput {
@@ -60,6 +67,9 @@ export function createDefaultVirtualCameraState(
       VIRTUAL_CAM_MAX_DIST_SCALE
     ),
     gyroQuat: null,
+    moveOffsetX: 0,
+    moveOffsetY: 0,
+    moveOffsetZ: 0,
   };
 }
 
@@ -176,7 +186,76 @@ function extractRollRelativeToWorldUp(q: THREE.Quaternion): number {
 }
 
 /**
- * ベース姿勢(evaluateCameraWorkPoseの結果)にバーチャルカメラの距離・向き・画角・傾きを重畳する。
+ * カメラ姿勢とジョイスティック/WASD入力（inputX: 右+, inputY: 前+, inputHeight: 上+）から
+ * 水平方向・高さ方向の自由移動オフセットを1フレーム分進める。
+ */
+export function stepVirtualCameraMovement(
+  state: Pick<VirtualCameraState, 'moveOffsetX' | 'moveOffsetY' | 'moveOffsetZ'>,
+  cameraQuaternion: THREE.Quaternion,
+  inputX: number,
+  inputY: number,
+  inputHeight: number,
+  dtSec: number,
+  moveSpeedMps = 2.2,
+  heightSpeedMps = 1.4
+): { moveOffsetX: number; moveOffsetY: number; moveOffsetZ: number } {
+  const safeDt = THREE.MathUtils.clamp(Number.isFinite(dtSec) ? dtSec : 0, 0, 0.1);
+  const safeX = Number.isFinite(inputX) ? THREE.MathUtils.clamp(inputX, -1, 1) : 0;
+  const safeY = Number.isFinite(inputY) ? THREE.MathUtils.clamp(inputY, -1, 1) : 0;
+  const safeH = Number.isFinite(inputHeight)
+    ? THREE.MathUtils.clamp(inputHeight, -1, 1)
+    : 0;
+
+  const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(cameraQuaternion);
+  fwd.y = 0;
+  if (fwd.lengthSq() < 1e-6) {
+    const camUp = new THREE.Vector3(0, 1, 0).applyQuaternion(cameraQuaternion);
+    camUp.y = 0;
+    if (camUp.lengthSq() >= 1e-6) {
+      fwd.copy(camUp);
+    } else {
+      fwd.set(0, 0, -1);
+    }
+  }
+  fwd.normalize();
+
+  const right = new THREE.Vector3().crossVectors(fwd, WORLD_UP);
+  if (right.lengthSq() < 1e-6) {
+    right.set(1, 0, 0);
+  } else {
+    right.normalize();
+  }
+
+  const curX = Number.isFinite(state.moveOffsetX) ? (state.moveOffsetX as number) : 0;
+  const curY = Number.isFinite(state.moveOffsetY) ? (state.moveOffsetY as number) : 0;
+  const curZ = Number.isFinite(state.moveOffsetZ) ? (state.moveOffsetZ as number) : 0;
+
+  const moveStep = moveSpeedMps * safeDt;
+  const dx = (fwd.x * safeY + right.x * safeX) * moveStep;
+  const dz = (fwd.z * safeY + right.z * safeX) * moveStep;
+  const dy = safeH * heightSpeedMps * safeDt;
+
+  return {
+    moveOffsetX: THREE.MathUtils.clamp(
+      curX + dx,
+      -VIRTUAL_CAM_MAX_MOVE_XZ,
+      VIRTUAL_CAM_MAX_MOVE_XZ
+    ),
+    moveOffsetY: THREE.MathUtils.clamp(
+      curY + dy,
+      VIRTUAL_CAM_MIN_MOVE_Y,
+      VIRTUAL_CAM_MAX_MOVE_Y
+    ),
+    moveOffsetZ: THREE.MathUtils.clamp(
+      curZ + dz,
+      -VIRTUAL_CAM_MAX_MOVE_XZ,
+      VIRTUAL_CAM_MAX_MOVE_XZ
+    ),
+  };
+}
+
+/**
+ * ベース姿勢(evaluateCameraWorkPoseの結果)にバーチャルカメラの距離・移動・向き・画角・傾きを重畳する。
  */
 export function applyVirtualCameraPose(
   basePose: VirtualCameraPoseInput,
@@ -194,10 +273,33 @@ export function applyVirtualCameraPose(
   );
 
   const offsetFromTarget = basePose.camPos.clone().sub(basePose.lookAt);
-  const camPos = basePose.lookAt
+  const distScaledPos = basePose.lookAt
     .clone()
     .add(offsetFromTarget.multiplyScalar(distScale));
-  const targetDist = Math.max(0.5, camPos.distanceTo(basePose.lookAt));
+  const targetDist = Math.max(0.5, distScaledPos.distanceTo(basePose.lookAt));
+
+  const moveX = THREE.MathUtils.clamp(
+    Number.isFinite(state.moveOffsetX) ? (state.moveOffsetX as number) : 0,
+    -VIRTUAL_CAM_MAX_MOVE_XZ,
+    VIRTUAL_CAM_MAX_MOVE_XZ
+  );
+  const moveY = THREE.MathUtils.clamp(
+    Number.isFinite(state.moveOffsetY) ? (state.moveOffsetY as number) : 0,
+    VIRTUAL_CAM_MIN_MOVE_Y,
+    VIRTUAL_CAM_MAX_MOVE_Y
+  );
+  const moveZ = THREE.MathUtils.clamp(
+    Number.isFinite(state.moveOffsetZ) ? (state.moveOffsetZ as number) : 0,
+    -VIRTUAL_CAM_MAX_MOVE_XZ,
+    VIRTUAL_CAM_MAX_MOVE_XZ
+  );
+
+  const camPos = distScaledPos.clone();
+  camPos.x += moveX;
+  camPos.z += moveZ;
+  camPos.y = Math.max(VIRTUAL_CAM_MIN_FLOOR_Y, camPos.y + moveY);
+  const actualMoveDelta = camPos.clone().sub(distScaledPos);
+  const translatedLookAt = basePose.lookAt.clone().add(actualMoveDelta);
 
   if (state.gyroQuat) {
     const baseView = basePose.lookAt.clone().sub(basePose.camPos);
@@ -237,7 +339,7 @@ export function applyVirtualCameraPose(
     Math.abs(state.rollRad) <= 1e-6;
 
   if (isDragNeutral) {
-    const lookAt = basePose.lookAt.clone();
+    const lookAt = translatedLookAt;
     const quaternion = buildLookAtQuaternion(camPos, lookAt, clampedBaseRoll);
     return {
       camPos,
@@ -251,7 +353,7 @@ export function applyVirtualCameraPose(
 
   const baseQuat = buildLookAtQuaternion(
     camPos,
-    basePose.lookAt,
+    translatedLookAt,
     clampedBaseRoll
   );
   const clampedPitch = THREE.MathUtils.clamp(
@@ -307,13 +409,17 @@ export function virtualCameraToAdjustment(
     rollRad = extractRollRelativeToWorldUp(state.gyroQuat);
   }
 
-  if (
-    baseAdjust?.heightOffset !== undefined &&
-    Math.abs(baseAdjust.heightOffset) >= 0.005
-  ) {
-    result.heightOffset = Number(
-      THREE.MathUtils.clamp(baseAdjust.heightOffset, -0.9, 1.5).toFixed(2)
-    );
+  const moveYOffset = Number.isFinite(state.moveOffsetY)
+    ? (state.moveOffsetY as number)
+    : 0;
+  const combinedHeight = THREE.MathUtils.clamp(
+    (baseAdjust?.heightOffset ?? 0) + moveYOffset,
+    -0.9,
+    1.5
+  );
+  const roundedHeight = Math.round(combinedHeight * 100) / 100;
+  if (Math.abs(roundedHeight) >= 0.005) {
+    result.heightOffset = Number(roundedHeight.toFixed(2));
   }
 
   const combinedDist = THREE.MathUtils.clamp(
