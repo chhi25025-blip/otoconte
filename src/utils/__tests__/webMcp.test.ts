@@ -135,6 +135,14 @@ describe('OtoConte WebMCP integration', () => {
       focalLength: '85mm',
     });
 
+    // switch_board_tab で practice タブへ切り替えられること
+    const switchOutput = await registered.get('switch_board_tab')!.execute({
+      tab: 'practice',
+    });
+    const parsedSwitch = JSON.parse(switchOutput.content[0].text);
+    expect(parsedSwitch.ok).toBe(true);
+    expect(handlers.switchBoardTab).toHaveBeenCalledWith('practice');
+
     // クリーンアップで全ツール解除されること
     res.cleanup();
     expect(unregisterSpy).toHaveBeenCalledTimes(9);

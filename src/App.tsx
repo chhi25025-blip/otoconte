@@ -41,6 +41,7 @@ import {
   CameraWorkStudio3D,
   evaluateCameraWorkPose,
 } from './components/CameraWorkStudio3D';
+import { PracticeStudio } from './components/PracticeStudio';
 import {
   ANGLE_LABELS,
   CAMERA_WORKS,
@@ -2816,10 +2817,10 @@ export function App() {
           </div>
         )}
 
-        {/* ================= 画面4: ボード（1画面1目的の3タブ構成） ================= */}
+        {/* ================= 画面4: ボード（1画面1目的の4タブ構成） ================= */}
         {screen === 'board' && activeProject && (
           <div className="space-y-4">
-            {/* クリーンな上部行：タイトル ＋ 3タブセグメントコントロール ＋ 「⋯」メニュー */}
+            {/* クリーンな上部行：タイトル ＋ 4タブセグメントコントロール ＋ 「⋯」メニュー */}
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div className="flex items-center gap-2.5 min-w-0">
                 <h1 className="text-base sm:text-lg font-bold text-zinc-900 dark:text-white truncate">
@@ -2831,26 +2832,30 @@ export function App() {
               </div>
 
               <div className="flex items-center justify-between sm:justify-end gap-2">
-                {/* 控えめすりガラスの3タブ切替 */}
+                {/* 控えめすりガラスの4タブ切替 */}
                 <div className="inline-flex items-center p-1 rounded-xl bg-zinc-200/70 dark:bg-zinc-800/70 backdrop-blur-sm text-xs">
                   {(
                     [
-                      { id: 'audio', label: '1. 曲・区間' },
-                      { id: 'compose', label: '2. 構成・3D' },
-                      { id: 'shoot', label: '3. 現場で撮る' },
-                    ] as { id: BoardTab; label: string }[]
+                      { id: 'audio', short: '1. 曲', suffix: '・区間' },
+                      { id: 'compose', short: '2. 構成', suffix: '・3D' },
+                      { id: 'practice', short: '3. 練習', suffix: '' },
+                      { id: 'shoot', short: '4. 現場', suffix: 'で撮る' },
+                    ] as { id: BoardTab; short: string; suffix: string }[]
                   ).map((t) => (
                     <button
                       key={t.id}
                       type="button"
                       onClick={() => setBoardTab(t.id)}
-                      className={`px-3 py-1.5 rounded-lg font-medium transition ${
+                      className={`px-2.5 sm:px-3 py-1.5 rounded-lg font-medium transition whitespace-nowrap ${
                         boardTab === t.id
                           ? 'bg-white dark:bg-zinc-900 text-zinc-900 dark:text-white shadow-sm font-semibold'
                           : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-white'
                       }`}
                     >
-                      {t.label}
+                      {t.short}
+                      {t.suffix && (
+                        <span className="hidden sm:inline">{t.suffix}</span>
+                      )}
                     </button>
                   ))}
                 </div>
@@ -2939,6 +2944,17 @@ export function App() {
                 </div>
               </div>
             </div>
+
+            {/* ボード共通：全タブ共有の曲再生要素（2.構成と3.練習の両方で再生同期可能） */}
+            {activeAudioUrl && (
+              <audio
+                ref={audioRef}
+                src={activeAudioUrl}
+                preload="auto"
+                onEnded={() => setIsTimelinePlaying(false)}
+                className="hidden"
+              />
+            )}
 
             {/* ---------------- TAB 1: 曲・区間 ---------------- */}
             {boardTab === 'audio' && (
@@ -3238,30 +3254,20 @@ export function App() {
                             </button>
                           )}
 
-                          {!show3DStudio && (
-                            <button
-                              type="button"
-                              onClick={() => setShow3DStudio(true)}
-                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200"
-                            >
-                              <Camera className="w-3.5 h-3.5" />
-                              3Dを表示
-                            </button>
-                          )}
-                        </div>
-                      </div>
-
-                      {activeAudioUrl && (
-                        <audio
-                          ref={audioRef}
-                          src={activeAudioUrl}
-                          preload="auto"
-                          onEnded={() => setIsTimelinePlaying(false)}
-                          className="hidden"
-                        />
+                      {!show3DStudio && (
+                        <button
+                          type="button"
+                          onClick={() => setShow3DStudio(true)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200"
+                        >
+                          <Camera className="w-3.5 h-3.5" />
+                          3Dを表示
+                        </button>
                       )}
+                    </div>
+                  </div>
 
-                      {/* タイムライン本体（上にはみ出す赤いシームレスヘッド付き） */}
+                  {/* タイムライン本体（上にはみ出す赤いシームレスヘッド付き） */}
                       <div className="relative pt-4 select-none">
                         <div
                           onPointerDown={handlePlayheadPointerDown}
@@ -3662,7 +3668,36 @@ export function App() {
               </div>
             )}
 
-            {/* ---------------- TAB 3: 現場で撮る（チェックリスト＋軽量3コマ絵コンテ） ---------------- */}
+            {/* ---------------- TAB 3: 練習（CGスタジオ + 実カメラ リハーサル） ---------------- */}
+            {boardTab === 'practice' && selectedShot && (
+              <PracticeStudio
+                shots={activeProject.shots}
+                selectedShot={selectedShot}
+                onSelectShot={setSelectedShotId}
+                aspectRatio={activeProject.aspectRatio}
+                subject={activeProject.subject}
+                projectPersonCount={activeProject.personCount}
+                locationTags={activeProject.locationTags}
+                timeOfDay={activeProject.timeOfDay}
+                onChangeTimeOfDay={(t) =>
+                  updateActiveProject((proj) => ({
+                    ...proj,
+                    timeOfDay: t,
+                  }))
+                }
+                theme={theme}
+                externalProgress={
+                  isTimelinePlaying || isScrubbingPlayhead
+                    ? (playheadActiveInfo?.localProgress ?? null)
+                    : null
+                }
+                isTimelinePlaying={isTimelinePlaying}
+                hasAudio={Boolean(activeAudioUrl)}
+                onToggleTimelinePlay={handleToggleTimelinePlay}
+              />
+            )}
+
+            {/* ---------------- TAB 4: 現場で撮る（チェックリスト＋軽量3コマ絵コンテ） ---------------- */}
             {boardTab === 'shoot' && (
               <div className="space-y-4">
                 {(() => {

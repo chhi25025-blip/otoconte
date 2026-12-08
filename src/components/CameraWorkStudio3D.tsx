@@ -2,10 +2,13 @@ import React, { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import {
   BookmarkPlus,
+  Box,
   Camera,
   Check,
   Crosshair,
   Eye,
+  Grid3x3,
+  Maximize2,
   Minimize2,
   Pause,
   Play,
@@ -75,6 +78,8 @@ interface CameraWorkStudio3DProps {
   timeOfDay?: TimeOfDay;
   onChangeTimeOfDay?: (t: TimeOfDay) => void;
   theme?: 'light' | 'dark';
+  /** 'studio' は構成編集向け、'practice' は練習タブ向けの大型ファインダー専念モード */
+  mode?: 'studio' | 'practice';
   /** タイムライン全体の再生中に渡される、現在のカット内の進行度 (0.0〜1.0) */
   externalProgress?: number | null;
   isExternalPlaying?: boolean;
@@ -633,12 +638,15 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
   timeOfDay,
   onChangeTimeOfDay,
   theme = 'light',
+  mode = 'studio',
   externalProgress = null,
   isExternalPlaying = false,
   onUpdateCameraAdjust,
   onSaveAsCustomTemplate,
   onClose,
 }) => {
+  const isPracticeMode = mode === 'practice';
+  const allowEditing = !isPracticeMode;
   const overviewCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const finderCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
@@ -647,6 +655,10 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
   const stageType: StageSceneType = shot.stageType || 'person';
   const [isCompanionFullscreen, setIsCompanionFullscreen] = useState(false);
   const [showAdjustPanel, setShowAdjustPanel] = useState(false);
+  const [showRuleOfThirdsGrid, setShowRuleOfThirdsGrid] = useState(
+    () => mode === 'practice'
+  );
+  const [showOverviewInPractice, setShowOverviewInPractice] = useState(false);
   const [showSaveForm, setShowSaveForm] = useState(false);
   const [saveTitle, setSaveTitle] = useState('');
   const [saveSourceNote, setSaveSourceNote] = useState('');
@@ -1268,19 +1280,21 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
         }
       }
 
-      engine.renderer.setSize(oWidth, oHeight, false);
-      engine.overlayGroup.visible = true;
-      const orb = orbitStateRef.current;
-      engine.overviewCamera.aspect = oWidth / Math.max(1, oHeight);
-      engine.overviewCamera.updateProjectionMatrix();
-      engine.overviewCamera.position.set(
-        orb.radius * Math.sin(orb.phi) * Math.sin(orb.theta),
-        orb.radius * Math.cos(orb.phi),
-        orb.radius * Math.sin(orb.phi) * Math.cos(orb.theta)
-      );
-      engine.overviewCamera.lookAt(0, 1.1, 0);
+      if (overviewCanvas.clientWidth > 0 && overviewCanvas.clientHeight > 0) {
+        engine.renderer.setSize(oWidth, oHeight, false);
+        engine.overlayGroup.visible = true;
+        const orb = orbitStateRef.current;
+        engine.overviewCamera.aspect = oWidth / Math.max(1, oHeight);
+        engine.overviewCamera.updateProjectionMatrix();
+        engine.overviewCamera.position.set(
+          orb.radius * Math.sin(orb.phi) * Math.sin(orb.theta),
+          orb.radius * Math.cos(orb.phi),
+          orb.radius * Math.sin(orb.phi) * Math.cos(orb.theta)
+        );
+        engine.overviewCamera.lookAt(0, 1.1, 0);
 
-      engine.renderer.render(engine.scene, engine.overviewCamera);
+        engine.renderer.render(engine.scene, engine.overviewCamera);
+      }
     };
 
     engineRef.current = engine;
@@ -1738,7 +1752,7 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
             </span>
           </div>
 
-          {onClose && !isCompanionFullscreen && (
+          {allowEditing && onClose && !isCompanionFullscreen && (
             <button
               type="button"
               onClick={onClose}
@@ -1795,7 +1809,7 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
             ))}
           </select>
 
-          {onUpdateCameraAdjust && (
+          {allowEditing && onUpdateCameraAdjust && (
             <button
               type="button"
               onClick={() => setShowAdjustPanel((v) => !v)}
@@ -1826,8 +1840,40 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
             }`}
           >
             <Smartphone className="w-3.5 h-3.5" />
-            バーチャルカメラ
+            {isPracticeMode && !isVirtualCamActive
+              ? 'バーチャルカメラで操作'
+              : 'バーチャルカメラ'}
           </button>
+
+          <button
+            type="button"
+            onClick={() => setShowRuleOfThirdsGrid((v) => !v)}
+            aria-pressed={showRuleOfThirdsGrid}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium transition shrink-0 ${
+              showRuleOfThirdsGrid
+                ? 'bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900'
+                : 'bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-200 dark:hover:bg-zinc-700'
+            }`}
+          >
+            <Grid3x3 className="w-3.5 h-3.5" />
+            三分割
+          </button>
+
+          {isPracticeMode && (
+            <button
+              type="button"
+              onClick={() => setShowOverviewInPractice((v) => !v)}
+              aria-pressed={showOverviewInPractice}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium transition shrink-0 ${
+                showOverviewInPractice
+                  ? 'bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900'
+                  : 'bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-200 dark:hover:bg-zinc-700'
+              }`}
+            >
+              <Box className="w-3.5 h-3.5" />
+              俯瞰ステージ
+            </button>
+          )}
 
           <button
             type="button"
@@ -1837,6 +1883,10 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
             {isCompanionFullscreen ? (
               <>
                 <Minimize2 className="w-3.5 h-3.5" /> 戻る
+              </>
+            ) : isPracticeMode ? (
+              <>
+                <Maximize2 className="w-3.5 h-3.5" /> 全画面
               </>
             ) : (
               <>
@@ -1853,7 +1903,17 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
           isCompanionFullscreen ? 'flex-1 items-stretch' : ''
         }`}
       >
-        <div className="lg:col-span-7 relative rounded-lg overflow-hidden bg-slate-200 dark:bg-[#242c3b] border border-slate-300 dark:border-slate-700/80 flex flex-col">
+        <div
+          className={
+            isPracticeMode && !showOverviewInPractice
+              ? 'hidden'
+              : `${
+                  isPracticeMode || isVirtualCamActive
+                    ? 'lg:col-span-4 order-last lg:order-first'
+                    : 'lg:col-span-7'
+                } relative rounded-lg overflow-hidden bg-slate-200 dark:bg-[#242c3b] border border-slate-300 dark:border-slate-700/80 flex flex-col`
+          }
+        >
           <div className="absolute top-2.5 left-2.5 z-10 pointer-events-none">
             <span className="px-2 py-0.5 rounded text-[11px] font-medium bg-white/85 dark:bg-slate-900/75 backdrop-blur-sm text-slate-700 dark:text-slate-100 border border-slate-300/80 dark:border-white/15">
               俯瞰ステージ · {LOCATION_BACKDROP_LABELS[backdrop]}
@@ -1872,7 +1932,17 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
           />
         </div>
 
-        <div className="lg:col-span-5 relative rounded-lg overflow-hidden bg-slate-100 dark:bg-[#1e2636] border border-slate-300 dark:border-slate-700/80 flex flex-col items-center justify-center p-2.5">
+        <div
+          className={`${
+            isPracticeMode
+              ? showOverviewInPractice
+                ? 'lg:col-span-8'
+                : 'lg:col-span-12'
+              : isVirtualCamActive
+                ? 'lg:col-span-8 order-first lg:order-last'
+                : 'lg:col-span-5'
+          } relative rounded-lg overflow-hidden bg-slate-100 dark:bg-[#1e2636] border border-slate-300 dark:border-slate-700/80 flex flex-col items-center justify-center p-2.5`}
+        >
           <div className="w-full h-6 flex items-center justify-between mb-1.5 px-0.5 gap-2">
             <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-800 dark:text-zinc-200 min-w-0 truncate">
               <Eye className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
@@ -1899,12 +1969,32 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
               className={
                 aspectRatio === '16:9'
                   ? `${
-                      isCompanionFullscreen ? 'max-w-[560px]' : 'max-w-[346px]'
+                      isPracticeMode
+                        ? isCompanionFullscreen
+                          ? 'max-w-[960px]'
+                          : 'max-w-[780px]'
+                        : isVirtualCamActive
+                          ? isCompanionFullscreen
+                            ? 'max-w-[820px]'
+                            : 'max-w-[680px]'
+                          : isCompanionFullscreen
+                            ? 'max-w-[560px]'
+                            : 'max-w-[346px]'
                     } w-full aspect-video mx-auto relative rounded overflow-hidden border ${
                       isVirtualCamActive ? 'border-amber-500 ring-1 ring-amber-400/50' : 'border-amber-500/50'
                     }`
                   : `${
-                      isCompanionFullscreen ? 'h-[320px]' : 'h-[195px]'
+                      isPracticeMode
+                        ? isCompanionFullscreen
+                          ? 'h-[68vh] min-h-[400px] max-h-[680px]'
+                          : 'h-[52vh] min-h-[360px] max-h-[560px]'
+                        : isVirtualCamActive
+                          ? isCompanionFullscreen
+                            ? 'h-[56vh] min-h-[380px] max-h-[580px]'
+                            : 'h-[380px] sm:h-[440px]'
+                          : isCompanionFullscreen
+                            ? 'h-[320px]'
+                            : 'h-[195px]'
                     } aspect-[9/16] mx-auto relative rounded overflow-hidden border ${
                       isVirtualCamActive ? 'border-amber-500 ring-1 ring-amber-400/50' : 'border-amber-500/50'
                     }`
@@ -1920,6 +2010,14 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
                   isVirtualCamActive ? 'touch-none cursor-move' : ''
                 }`}
               />
+              {showRuleOfThirdsGrid && (
+                <div className="absolute inset-0 pointer-events-none z-10">
+                  <div className="absolute inset-y-0 left-1/3 w-px bg-white/35" />
+                  <div className="absolute inset-y-0 left-2/3 w-px bg-white/35" />
+                  <div className="absolute inset-x-0 top-1/3 h-px bg-white/35" />
+                  <div className="absolute inset-x-0 top-2/3 h-px bg-white/35" />
+                </div>
+              )}
             </div>
           </div>
         </div>
@@ -1962,7 +2060,7 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
                 <Crosshair className="w-3.5 h-3.5" />
                 正面リセット
               </button>
-              {onUpdateCameraAdjust && (
+              {allowEditing && onUpdateCameraAdjust && (
                 <button
                   type="button"
                   onClick={handleSaveVirtualCamPose}
@@ -2039,7 +2137,7 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
       )}
 
       {/* 折りたたみ式：カメラ位置・画角のスライダー微調整パネル */}
-      {showAdjustPanel && onUpdateCameraAdjust && (
+      {allowEditing && showAdjustPanel && onUpdateCameraAdjust && (
         <div className="px-4 py-3 border-t border-zinc-200 dark:border-zinc-800 bg-zinc-50/80 dark:bg-[#16181d] space-y-3">
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-x-5 gap-y-2.5 text-xs">
             <label className="space-y-1">

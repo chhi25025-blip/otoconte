@@ -15,7 +15,7 @@ import {
   ToneType,
 } from '../types';
 
-export type BoardTab = 'audio' | 'compose' | 'shoot';
+export type BoardTab = 'audio' | 'compose' | 'practice' | 'shoot';
 
 export interface WebMcpToolResponse {
   content: Array<{ type: 'text'; text: string }>;
@@ -587,11 +587,11 @@ export function registerOtoConteWebMcpTools(
     {
       name: 'switch_board_tab',
       description:
-        'ボード画面のタブを切り替えます（audio: 曲・区間 / compose: 構成・3D / shoot: 現場で撮る）。',
+        'ボード画面のタブを切り替えます（audio: 曲・区間 / compose: 構成・3D / practice: 練習 / shoot: 現場で撮る）。',
       inputSchema: {
         type: 'object',
         properties: {
-          tab: { type: 'string', enum: ['audio', 'compose', 'shoot'] },
+          tab: { type: 'string', enum: ['audio', 'compose', 'practice', 'shoot'] },
         },
         required: ['tab'],
       },
