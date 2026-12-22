@@ -255,7 +255,6 @@ function pickDiverseMovingCameraWork(
       'truck-slide',
       'tracking-side',
       'zoom-in',
-      'whip-pan',
     ],
     outro: ['dolly-back', 'zoom-out', 'tilt-up', 'pan-slow', 'pedestal-down'],
   };
@@ -278,7 +277,6 @@ function pickDiverseMovingCameraWork(
       'zoom-in',
       'pan-slow',
       'tilt-up',
-      'whip-pan',
       'dolly-in',
     ],
     peak: [
@@ -288,7 +286,6 @@ function pickDiverseMovingCameraWork(
       'dolly-in',
       'zoom-in',
       'pan-slow',
-      'whip-pan',
     ],
     outro: ['dolly-back', 'zoom-out', 'pan-slow', 'pedestal-down', 'tilt-up'],
   };
@@ -341,7 +338,7 @@ function pickDiverseMovingCameraWork(
 
     if (
       patternKey === 'C' &&
-      (cwId === 'whip-pan' || cwId === 'truck-slide' || cwId === 'zoom-in')
+      (cwId === 'truck-slide' || cwId === 'zoom-in' || cwId === 'arc-circle')
     ) {
       score += 5;
     }
@@ -527,6 +524,89 @@ const ALL_SHOT_SIZES: ShotSize[] = [
   '超寄り',
 ];
 
+export function assignSpotsToSegments(
+  segmentCount: number,
+  spots: SpotPlanItem[]
+): Array<SpotPlanItem | undefined> {
+  if (segmentCount <= 0) return [];
+  const activeSpots = spots.filter((s) => s.weight !== 'skip');
+  if (activeSpots.length === 0) {
+    return Array.from({ length: segmentCount }, () => undefined);
+  }
+
+  const mainIndices: number[] = [];
+  const bridgeIndices: number[] = [];
+  activeSpots.forEach((spot, idx) => {
+    if (spot.weight === 'bridge') bridgeIndices.push(idx);
+    else mainIndices.push(idx);
+  });
+
+  const counts = new Array<number>(activeSpots.length).fill(0);
+
+  if (mainIndices.length === 0) {
+    for (let i = 0; i < segmentCount; i++) {
+      const idx = Math.min(
+        bridgeIndices.length - 1,
+        Math.floor((i / segmentCount) * bridgeIndices.length)
+      );
+      counts[bridgeIndices[idx]] += 1;
+    }
+  } else if (segmentCount <= mainIndices.length) {
+    for (let i = 0; i < segmentCount; i++) {
+      const mPick =
+        segmentCount === 1
+          ? mainIndices[0]
+          : mainIndices[
+              Math.round((i * (mainIndices.length - 1)) / (segmentCount - 1))
+            ];
+      counts[mPick] += 1;
+    }
+  } else {
+    for (const mIdx of mainIndices) {
+      counts[mIdx] = 1;
+    }
+    let remaining = segmentCount - mainIndices.length;
+
+    const maxBridgeSlots =
+      bridgeIndices.length > 0 && remaining > 0
+        ? Math.min(
+            bridgeIndices.length,
+            remaining,
+            Math.max(1, Math.floor(segmentCount * 0.25))
+          )
+        : 0;
+
+    for (let b = 0; b < maxBridgeSlots; b++) {
+      const bPickIdx =
+        maxBridgeSlots === 1
+          ? bridgeIndices[0]
+          : bridgeIndices[
+              Math.round((b * (bridgeIndices.length - 1)) / (maxBridgeSlots - 1))
+            ];
+      counts[bPickIdx] = 1;
+      remaining--;
+    }
+
+    let roundIdx = 0;
+    while (remaining > 0) {
+      counts[mainIndices[roundIdx % mainIndices.length]] += 1;
+      roundIdx++;
+      remaining--;
+    }
+  }
+
+  const result: Array<SpotPlanItem | undefined> = [];
+  for (let i = 0; i < activeSpots.length; i++) {
+    for (let c = 0; c < counts[i]; c++) {
+      result.push(activeSpots[i]);
+    }
+  }
+  while (result.length < segmentCount) {
+    result.push(activeSpots[activeSpots.length - 1]);
+  }
+  return result.slice(0, segmentCount);
+}
+
 export function generateShotsForPattern(
   input: GenerationInput,
   patternKey: PatternKey
@@ -611,7 +691,10 @@ export function generateShotsForPattern(
   let prevCameraWorkId: string | null = null;
   let movingWorkUsedCount = 0;
 
-  const activeSpots = (input.spots || []).filter((s) => s.weight !== 'skip');
+  const assignedSpots =
+    input.scopeMode === 'multi-spot'
+      ? assignSpotsToSegments(segments.length, input.spots || [])
+      : [];
   const plannedShots: PlannedShot[] = [];
 
   for (let i = 0; i < segments.length; i++) {
@@ -873,14 +956,8 @@ export function generateShotsForPattern(
     if (isMoving) movingWorkUsedCount++;
     prevCameraWorkId = cwInfo.id;
 
-    let assignedSpot: SpotPlanItem | undefined;
-    if (input.scopeMode === 'multi-spot' && activeSpots.length > 0) {
-      const spotIdx = Math.min(
-        activeSpots.length - 1,
-        Math.floor((i / segments.length) * activeSpots.length)
-      );
-      assignedSpot = activeSpots[spotIdx];
-    }
+    const assignedSpot =
+      input.scopeMode === 'multi-spot' ? assignedSpots[i] : undefined;
 
     const baseShortTitle = assignedSpot
       ? `${assignedSpot.name}：${bestTemplate.shortTitle.replace(/^【.*?】/, '')}`
@@ -1378,7 +1455,7 @@ export function buildAiConsultationPrompt(
   return `あなたはシネマティックVlogの撮影監督です。以下の絵コンテを私の要望に合わせて調整してください。
 【鉄則】
 1. 同じようなカットが2連続しないよう、隣り合うカットでは必ず orientation（landscape-only / architecture-space / nature-detail / foreground-reveal / from-behind / side-profile / look-back / front-view / over-shoulder / low-feet / hands-detail）、shotSize（超引き / 引き / ミドル / 寄り / 超寄り）、angle（eye-level / low-angle / ground-level / high-angle / top-down / dutch-angle）を変えてください。
-2. カメラワークは静止系（fix / rack-focus / frame-in-out）と動き系（dolly-in / truck-slide / dolly-tilt-up / zoom-in / zoom-out / pedestal-down / tracking-side / pan-slow / crane-rise / arc-circle / whip-pan等）をバランスよく配置してください。
+2. カメラワークは静止系（fix / rack-focus / frame-in-out）と動き系（dolly-in / truck-slide / dolly-tilt-up / zoom-in / zoom-out / pedestal-down / tracking-side / pan-slow / crane-rise / arc-circle等）をバランスよく配置してください。
 
 【条件】
 - タイトル: ${project.title} (${project.aspectRatio} / ${project.durationSec}秒 / サビ頭: ${project.climaxDropSec || '自動'}秒)

@@ -32,8 +32,9 @@ interface PracticeStudioProps {
   subject?: string;
   projectPersonCount?: PersonCountMode;
   locationTags?: string[];
+  projectTitle?: string;
   timeOfDay?: TimeOfDay;
-  onChangeTimeOfDay?: (t: TimeOfDay) => void;
+  onChangeTimeOfDay?: (t: TimeOfDay | undefined) => void;
   theme: 'light' | 'dark';
   externalProgress?: number | null;
   isTimelinePlaying: boolean;
@@ -49,6 +50,7 @@ export const PracticeStudio: React.FC<PracticeStudioProps> = ({
   subject,
   projectPersonCount,
   locationTags,
+  projectTitle,
   timeOfDay,
   onChangeTimeOfDay,
   theme,
@@ -217,10 +219,10 @@ export const PracticeStudio: React.FC<PracticeStudioProps> = ({
   return (
     <div className="space-y-3">
       {/* 上部リハーサルバー：CG/実カメラ切替・曲同期再生・カット選択 */}
-      <div className="bg-white dark:bg-[#1c1e23] border border-zinc-200 dark:border-zinc-800 rounded-2xl p-3 space-y-2.5 shadow-sm">
+      <div className="bg-white/55 dark:bg-white/[0.06] backdrop-blur-xl border border-slate-900/[0.11] dark:border-white/[0.12] ring-1 ring-inset ring-white/75 dark:ring-0 rounded-2xl p-3 space-y-2.5 shadow-sm">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div
-            className="inline-flex items-center p-1 rounded-xl bg-zinc-100 dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 text-xs"
+            className="inline-flex items-center p-1 rounded-xl bg-slate-900/[0.06] dark:bg-white/[0.08] border border-slate-900/[0.12] dark:border-white/[0.14] text-xs"
             role="group"
             aria-label="練習モード"
           >
@@ -229,8 +231,8 @@ export const PracticeStudio: React.FC<PracticeStudioProps> = ({
               onClick={() => setPracticeMode('cg')}
               className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-medium transition ${
                 practiceMode === 'cg'
-                  ? 'bg-white dark:bg-zinc-900 text-zinc-900 dark:text-white shadow-sm font-semibold'
-                  : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-white'
+                  ? 'bg-white/95 dark:bg-white/[0.18] text-zinc-900 dark:text-white shadow-xs ring-1 ring-slate-900/[0.10] dark:ring-0 font-semibold'
+                  : 'text-zinc-600 dark:text-zinc-300 hover:text-zinc-950 dark:hover:text-white'
               }`}
             >
               <Box className="w-3.5 h-3.5 text-amber-500" />
@@ -241,8 +243,8 @@ export const PracticeStudio: React.FC<PracticeStudioProps> = ({
               onClick={() => setPracticeMode('camera')}
               className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-medium transition ${
                 practiceMode === 'camera'
-                  ? 'bg-white dark:bg-zinc-900 text-zinc-900 dark:text-white shadow-sm font-semibold'
-                  : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-white'
+                  ? 'bg-white/95 dark:bg-white/[0.18] text-zinc-900 dark:text-white shadow-xs ring-1 ring-slate-900/[0.10] dark:ring-0 font-semibold'
+                  : 'text-zinc-600 dark:text-zinc-300 hover:text-zinc-950 dark:hover:text-white'
               }`}
             >
               <Video className="w-3.5 h-3.5 text-amber-500" />
@@ -262,7 +264,7 @@ export const PracticeStudio: React.FC<PracticeStudioProps> = ({
             className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition ${
               isTimelinePlaying
                 ? 'bg-amber-500 text-zinc-950 font-semibold'
-                : 'bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-200 dark:hover:bg-zinc-700 disabled:opacity-45 disabled:cursor-not-allowed'
+                : 'bg-white/65 dark:bg-white/[0.09] border border-slate-900/[0.15] dark:border-white/[0.15] text-zinc-800 dark:text-zinc-100 hover:bg-white/95 dark:hover:bg-white/[0.16] hover:border-slate-900/[0.26] shadow-xs disabled:opacity-45 disabled:cursor-not-allowed'
             }`}
           >
             {isTimelinePlaying ? (
@@ -286,7 +288,7 @@ export const PracticeStudio: React.FC<PracticeStudioProps> = ({
                 className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs whitespace-nowrap transition shrink-0 ${
                   isSelected
                     ? 'bg-zinc-900 dark:bg-amber-500 text-white dark:text-zinc-950 font-semibold shadow-sm'
-                    : 'bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-700'
+                    : 'bg-white/65 dark:bg-white/[0.09] border border-slate-900/[0.15] dark:border-white/[0.15] text-zinc-800 dark:text-zinc-100 hover:bg-white/95 dark:hover:bg-white/[0.16] hover:border-slate-900/[0.26] shadow-xs'
                 }`}
               >
                 <span className="font-mono text-[10px] opacity-75">
@@ -311,6 +313,7 @@ export const PracticeStudio: React.FC<PracticeStudioProps> = ({
           subject={subject}
           projectPersonCount={projectPersonCount}
           locationTags={locationTags}
+          projectTitle={projectTitle}
           timeOfDay={timeOfDay}
           onChangeTimeOfDay={onChangeTimeOfDay}
           theme={theme}
@@ -324,18 +327,18 @@ export const PracticeStudio: React.FC<PracticeStudioProps> = ({
         <div
           className={
             isCameraFullscreen
-              ? 'fixed inset-0 z-50 bg-white dark:bg-[#121316] flex flex-col p-3 sm:p-5 overflow-y-auto'
-              : 'bg-white dark:bg-[#1c1e23] border border-zinc-200 dark:border-zinc-800 rounded-xl overflow-hidden shadow-sm'
+              ? 'fixed inset-0 z-50 bg-white/95 dark:bg-[#121316]/95 backdrop-blur-xl flex flex-col p-3 sm:p-5 overflow-y-auto'
+              : 'bg-white/55 dark:bg-white/[0.06] backdrop-blur-xl border border-slate-900/[0.11] dark:border-white/[0.12] ring-1 ring-inset ring-white/75 dark:ring-0 rounded-2xl overflow-hidden shadow-sm'
           }
         >
           {/* 操作ヘッダー */}
-          <div className="px-4 py-2.5 border-b border-zinc-200 dark:border-zinc-800 flex flex-wrap items-center gap-2">
+          <div className="px-4 py-2.5 border-b border-slate-900/[0.09] dark:border-white/[0.10] flex flex-wrap items-center gap-2">
             <div className="flex items-center gap-2 min-w-0 flex-1">
               <Camera className="w-4 h-4 text-amber-500 shrink-0" />
               <span className="text-xs sm:text-sm font-semibold text-zinc-900 dark:text-zinc-100 truncate">
                 #{shotIndex + 1} {selectedShot.shortTitle}
               </span>
-              <span className="text-[11px] px-2 py-0.5 rounded-md bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300 font-medium shrink-0">
+              <span className="text-[11px] px-2 py-0.5 rounded-md bg-slate-900/[0.07] dark:bg-white/[0.10] text-zinc-700 dark:text-zinc-200 border border-slate-900/[0.09] dark:border-white/[0.12] font-medium shrink-0">
                 {cw.shortName}
               </span>
             </div>
@@ -365,7 +368,7 @@ export const PracticeStudio: React.FC<PracticeStudioProps> = ({
               <button
                 type="button"
                 onClick={handleToggleFacing}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-200 dark:hover:bg-zinc-700 transition"
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium bg-white/65 dark:bg-white/[0.09] border border-slate-900/[0.15] dark:border-white/[0.15] text-zinc-800 dark:text-zinc-100 hover:bg-white/95 dark:hover:bg-white/[0.16] hover:border-slate-900/[0.26] shadow-xs transition"
               >
                 <RefreshCw className="w-3.5 h-3.5" />
                 {facingMode === 'environment' ? '外カメラ' : '内カメラ'}
@@ -378,7 +381,7 @@ export const PracticeStudio: React.FC<PracticeStudioProps> = ({
                 className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium transition ${
                   showGrid
                     ? 'bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900'
-                    : 'bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-200 dark:hover:bg-zinc-700'
+                    : 'bg-white/65 dark:bg-white/[0.09] border border-slate-900/[0.15] dark:border-white/[0.15] text-zinc-800 dark:text-zinc-100 hover:bg-white/95 dark:hover:bg-white/[0.16] hover:border-slate-900/[0.26] shadow-xs'
                 }`}
               >
                 <Grid3x3 className="w-3.5 h-3.5" />
@@ -388,7 +391,7 @@ export const PracticeStudio: React.FC<PracticeStudioProps> = ({
               <button
                 type="button"
                 onClick={() => setIsCameraFullscreen((v) => !v)}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-200 dark:hover:bg-zinc-700 transition"
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium bg-white/65 dark:bg-white/[0.09] border border-slate-900/[0.15] dark:border-white/[0.15] text-zinc-800 dark:text-zinc-100 hover:bg-white/95 dark:hover:bg-white/[0.16] hover:border-slate-900/[0.26] shadow-xs transition"
               >
                 {isCameraFullscreen ? (
                   <>
@@ -405,7 +408,7 @@ export const PracticeStudio: React.FC<PracticeStudioProps> = ({
 
           {/* ライブカメラビューポート */}
           <div
-            className={`p-3 bg-zinc-100 dark:bg-[#141519] flex flex-col items-center justify-center ${
+            className={`p-3 bg-slate-900/[0.06] dark:bg-black/35 flex flex-col items-center justify-center ${
               isCameraFullscreen ? 'flex-1' : ''
             }`}
           >
@@ -518,7 +521,7 @@ export const PracticeStudio: React.FC<PracticeStudioProps> = ({
           </div>
 
           {/* 下部タイマー操作バー */}
-          <div className="px-4 py-2.5 border-t border-zinc-200 dark:border-zinc-800 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="px-4 py-2.5 border-t border-slate-900/[0.09] dark:border-white/[0.10] flex flex-wrap items-center justify-between gap-2 text-xs">
             <div className="flex items-center gap-2">
               <button
                 type="button"
@@ -538,7 +541,7 @@ export const PracticeStudio: React.FC<PracticeStudioProps> = ({
               <button
                 type="button"
                 onClick={() => setTimerProgress(0)}
-                className="px-2.5 py-1 rounded-lg bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-200 dark:hover:bg-zinc-700 transition"
+                className="px-2.5 py-1 rounded-lg bg-white/65 dark:bg-white/[0.09] border border-slate-900/[0.15] dark:border-white/[0.15] text-zinc-800 dark:text-zinc-100 hover:bg-white/95 dark:hover:bg-white/[0.16] hover:border-slate-900/[0.26] shadow-xs transition"
               >
                 0秒へ戻す
               </button>

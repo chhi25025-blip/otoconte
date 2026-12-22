@@ -124,24 +124,6 @@ describe('evaluateCameraWorkPose physical limits & FOV-relative motion', () => {
     expect(wideTravel).toBeLessThanOrEqual(2.6);
   });
 
-  it('keeps whip-pan intentionally snappy in the final 35%', () => {
-    const shot = createMockShot({
-      cameraWorkId: 'whip-pan',
-      shotSize: 'ミドル',
-      focalLength: '35mm',
-      orientation: 'front-view',
-      stageType: 'person',
-      durationSec: 2,
-    });
-
-    const beforeWhip = evaluateCameraWorkPose(shot, 'person', 0.65, true, false);
-    const afterWhip = evaluateCameraWorkPose(shot, 'person', 1, true, false);
-
-    expect(afterWhip.lookAt.distanceTo(beforeWhip.lookAt)).toBeGreaterThanOrEqual(
-      2.0
-    );
-  });
-
   it('produces subtle organic sway without large drift for handheld', () => {
     const shot = createMockShot({
       cameraWorkId: 'handheld',
@@ -250,5 +232,53 @@ describe('evaluateCameraWorkPose physical limits & FOV-relative motion', () => {
     const pose = evaluateCameraWorkPose(shot, 'landscape', 0.5, false, false);
     expect(pose.lookAt.y).toBeGreaterThanOrEqual(1.1);
     expect(Math.abs(pose.camPos.y - pose.lookAt.y)).toBeLessThanOrEqual(0.35);
+  });
+
+  it('lowers 3D camera height to waist level (~0.92m) when shot text specifies waist-level framing', () => {
+    const eyeShot = createMockShot({
+      shotSize: 'ミドル',
+      angle: 'eye-level',
+      orientation: 'from-behind',
+      shortTitle: '後ろ姿の歩き',
+      text: '被写体の背後から歩く',
+    });
+    const waistShot = createMockShot({
+      shotSize: 'ミドル',
+      angle: 'eye-level',
+      orientation: 'from-behind',
+      shortTitle: 'ウエストレベル追従',
+      text: 'カメラをウエストレベル（腰の高さ）に構えて後ろを歩く',
+    });
+
+    const eyePose = evaluateCameraWorkPose(eyeShot, 'person', 0.5, true, false);
+    const waistPose = evaluateCameraWorkPose(waistShot, 'person', 0.5, true, false);
+
+    expect(eyePose.camPos.y).toBeCloseTo(1.38, 1);
+    expect(waistPose.camPos.y).toBeCloseTo(0.92, 1);
+    expect(waistPose.camPos.y).toBeLessThan(eyePose.camPos.y - 0.3);
+  });
+
+  it('aligns camera strictly along -Z forward heading when alignForwardToHeading is enabled', () => {
+    const shot = createMockShot({
+      shotSize: 'ミドル',
+      orientation: 'hands-detail',
+      stageType: 'table',
+      cameraWorkId: 'fix',
+      includesPerson: false,
+    });
+
+    const pose = evaluateCameraWorkPose(
+      shot,
+      'table',
+      0.5,
+      false,
+      false,
+      undefined,
+      true
+    );
+    expect(pose.camPos.x).toBeCloseTo(0, 4);
+    expect(pose.lookAt.x).toBeCloseTo(0, 4);
+    expect(pose.lookAt.z).toBeLessThan(pose.camPos.z);
+    expect(pose.camPos.z).toBeLessThanOrEqual(3.25);
   });
 });

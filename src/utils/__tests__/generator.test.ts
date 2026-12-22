@@ -7,6 +7,7 @@ import {
 } from '../../data/knowledgeBase';
 import {
   GenerationInput,
+  assignSpotsToSegments,
   calculateSectionDurations,
   createInitialSampleProjects,
   generateAllPatterns,
@@ -19,7 +20,10 @@ import {
   createCustomTemplateFromShot,
   parseMvShotPatternsFromText,
 } from '../customTemplates';
-import { sliceWaveformForTrimRange } from '../audioWaveform';
+import {
+  deriveCutSegmentsFromWaveform,
+  sliceWaveformForTrimRange,
+} from '../audioWaveform';
 import {
   SAMPLE_TABITOMO_SHARE_URL,
   analyzeSolarLighting,
@@ -469,5 +473,50 @@ describe('OtoConte v2.3 Composition Variety, Audio Trimming & Timeline Tests', (
       expect(s.shortTitle).not.toMatch(/(?<!\d)(16|85)mm/);
       expect(s.text).not.toMatch(/(?<!\d)(16|85)mm/);
     }
+  });
+
+  it('guarantees all main spots appear and caps bridge station spots to brief transitions', () => {
+    const spots = [
+      { id: 's1', name: '東京駅', category: '駅', arrivalTime: '08:30', stayMinutes: 15, day: 1, weight: 'bridge' as const },
+      { id: 's2', name: '鎌倉小町通り', category: '街', arrivalTime: '10:00', stayMinutes: 60, day: 1, weight: 'main' as const },
+      { id: 's3', name: '鶴岡八幡宮', category: '神社', arrivalTime: '11:30', stayMinutes: 45, day: 1, weight: 'main' as const },
+      { id: 's4', name: '長谷駅', category: '駅', arrivalTime: '13:00', stayMinutes: 10, day: 1, weight: 'bridge' as const },
+      { id: 's5', name: '長谷寺', category: '寺', arrivalTime: '13:20', stayMinutes: 45, day: 1, weight: 'main' as const },
+      { id: 's6', name: '由比ヶ浜海岸', category: '海', arrivalTime: '16:30', stayMinutes: 50, day: 1, weight: 'main' as const },
+    ];
+
+    const assigned = assignSpotsToSegments(9, spots);
+    expect(assigned.length).toBe(9);
+
+    const names = assigned.map((s) => s?.name);
+    expect(names).toContain('鎌倉小町通り');
+    expect(names).toContain('鶴岡八幡宮');
+    expect(names).toContain('長谷寺');
+    expect(names).toContain('由比ヶ浜海岸');
+
+    const bridgeCount = assigned.filter((s) => s?.weight === 'bridge').length;
+    expect(bridgeCount).toBeLessThanOrEqual(2);
+  });
+
+  it('places automatic waveform cut points at 0.1s precision with exact total duration', () => {
+    const duration = 20;
+    const peaks = Array.from({ length: 240 }, (_, i) => {
+      const sec = (i / 240) * duration;
+      if (Math.abs(sec - 4.3) < 0.09) return 1.0;
+      if (Math.abs(sec - 9.7) < 0.09) return 1.0;
+      if (Math.abs(sec - 14.2) < 0.09) return 1.0;
+      return 0.2;
+    });
+
+    const segments = deriveCutSegmentsFromWaveform(peaks, duration, 14.2, 6);
+    const total = Number(
+      segments.reduce((acc, s) => acc + s.durationSec, 0).toFixed(1)
+    );
+    expect(total).toBe(duration);
+
+    const cutStarts = segments.map((s) => s.startSec);
+    // At least one onset lands on a non-0.5s tenth (0.1s precision)
+    expect(cutStarts.some((s) => Math.abs((s * 2) % 1) > 0.01)).toBe(true);
+    expect(cutStarts.some((s) => Math.abs(s - 4.3) <= 0.15)).toBe(true);
   });
 });

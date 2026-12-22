@@ -23,14 +23,14 @@ export interface WaveformCutSegment {
 
 /**
  * フル尺波形（fullPeaks）から、指定した使用区間 [trimStartSec, trimStartSec + clipDurationSec] の
- * 120サンプル波形・サビ頭位置・推定BPMを切り出して計算する
+ * 高精細波形（既定240サンプル）・サビ頭位置・推定BPMを切り出して計算する
  */
 export function sliceWaveformForTrimRange(
   fullPeaks: number[],
   fullDurationSec: number,
   trimStartSec: number,
   clipDurationSec: number,
-  sampleCount = 120
+  sampleCount = 240
 ): {
   trimStartSec: number;
   durationSec: number;
@@ -108,7 +108,7 @@ export function sliceWaveformForTrimRange(
     2.5,
     Math.min(
       safeDuration - 3,
-      Math.round((bestIndex / sampleCount) * safeDuration * 2) / 2
+      Math.round((bestIndex / sampleCount) * safeDuration * 10) / 10
     )
   );
 
@@ -145,7 +145,7 @@ export async function extractWaveformFromFile(
   try {
     const audioBuffer = await audioCtx.decodeAudioData(arrayBuffer);
     const fullDurationSec = Math.max(5, Math.round(audioBuffer.duration * 10) / 10);
-    const fullSampleCount = 240;
+    const fullSampleCount = 600;
 
     const channelData = audioBuffer.getChannelData(0);
     const blockSize = Math.max(1, Math.floor(channelData.length / fullSampleCount));
@@ -255,12 +255,12 @@ export function deriveCutSegmentsFromWaveform(
         bestIdx = i;
       }
     }
-    effectiveClimaxSec = Math.round(bestIdx * secPerBin * 2) / 2;
+    effectiveClimaxSec = Math.round(bestIdx * secPerBin * 10) / 10;
   }
 
   const onsetScores: { sec: number; score: number }[] = [];
   for (let i = 2; i < n - 2; i++) {
-    const sec = Math.round(i * secPerBin * 2) / 2;
+    const sec = Math.round(i * secPerBin * 10) / 10;
     const diffUp = Math.max(0, peaks[i] - peaks[i - 1]);
     const localChange = Math.abs(
       (peaks[i] + peaks[i + 1]) / 2 - (peaks[i - 1] + peaks[i - 2]) / 2
@@ -272,14 +272,14 @@ export function deriveCutSegmentsFromWaveform(
   }
 
   const minGapSec = Math.max(
-    1.4,
-    Number(((safeDuration / targetCutCount) * 0.6).toFixed(1))
+    1.0,
+    Number(((safeDuration / targetCutCount) * 0.55).toFixed(1))
   );
-  const cutPoints: number[] = [0, effectiveClimaxSec, safeDuration];
+  const cutPoints: number[] = [0, Number(effectiveClimaxSec.toFixed(1)), Number(safeDuration.toFixed(1))];
 
   const preClimaxTarget = Math.max(1.8, effectiveClimaxSec - 2.5);
-  if (preClimaxTarget >= minGapSec && effectiveClimaxSec - preClimaxTarget >= 1.4) {
-    cutPoints.push(Math.round(preClimaxTarget * 2) / 2);
+  if (preClimaxTarget >= minGapSec && effectiveClimaxSec - preClimaxTarget >= 1.2) {
+    cutPoints.push(Math.round(preClimaxTarget * 10) / 10);
   }
 
   const sortedCandidates = [...onsetScores].sort((a, b) => b.score - a.score);
@@ -302,9 +302,9 @@ export function deriveCutSegmentsFromWaveform(
         splitIdx = i;
       }
     }
-    if (maxSpan < 2.0) break;
+    if (maxSpan < 1.6) break;
     const midSec =
-      Math.round(((cutPoints[splitIdx] + cutPoints[splitIdx + 1]) / 2) * 2) / 2;
+      Math.round(((cutPoints[splitIdx] + cutPoints[splitIdx + 1]) / 2) * 10) / 10;
     if (cutPoints.includes(midSec)) break;
     cutPoints.push(midSec);
     cutPoints.sort((a, b) => a - b);
@@ -316,7 +316,10 @@ export function deriveCutSegmentsFromWaveform(
   const segments: WaveformCutSegment[] = [];
   for (let i = 0; i < cutPoints.length - 1; i++) {
     const startSec = Number(cutPoints[i].toFixed(1));
-    const endSec = Number(cutPoints[i + 1].toFixed(1));
+    const endSec =
+      i === cutPoints.length - 2
+        ? Number(safeDuration.toFixed(1))
+        : Number(cutPoints[i + 1].toFixed(1));
     const durationSec = Number((endSec - startSec).toFixed(1));
     const midSec = (startSec + endSec) / 2;
 

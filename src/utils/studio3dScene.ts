@@ -4,14 +4,22 @@ import {
   isShotWithPerson,
 } from '../data/knowledgeBase';
 import {
+  ActorPose,
   AspectRatio,
   CameraAdjustment,
+  ForegroundFramingStyle,
   PersonCountMode,
   PlannedShot,
   ShotSize,
+  StagePathStyle,
   StageSceneType,
   TimeOfDay,
 } from '../types';
+import {
+  buildAutoScenePropsForShot,
+  createScenePropObject,
+  resolveActorPoseAngles,
+} from './scenePropsCatalog';
 
 export const TIME_OF_DAY_OPTIONS: { value: TimeOfDay; label: string }[] = [
   { value: 'morning', label: '朝' },
@@ -20,11 +28,47 @@ export const TIME_OF_DAY_OPTIONS: { value: TimeOfDay; label: string }[] = [
   { value: 'night', label: '夜' },
 ];
 
+export const STAGE_PATH_STYLE_OPTIONS: {
+  value: StagePathStyle;
+  label: string;
+}[] = [
+  { value: 'straight', label: '直線' },
+  { value: 'curve', label: 'カーブ' },
+  { value: 'stairs', label: '階段' },
+  { value: 'plaza', label: '広場' },
+];
+
+export const FOREGROUND_FRAMING_OPTIONS: {
+  value: ForegroundFramingStyle;
+  label: string;
+}[] = [
+  { value: 'none', label: 'なし' },
+  { value: 'gate', label: '門・額縁' },
+  { value: 'leaves', label: '前ボケ葉' },
+];
+
+export function parseSpotTimeToTimeOfDay(
+  spotTime?: string
+): TimeOfDay | undefined {
+  if (!spotTime) return undefined;
+  const match = spotTime.trim().match(/^(\d{1,2}):(\d{2})/);
+  if (!match) return undefined;
+  const hour = Number(match[1]);
+  if (!Number.isFinite(hour) || hour < 0 || hour > 23) return undefined;
+  if (hour >= 5 && hour <= 9) return 'morning';
+  if (hour >= 10 && hour <= 15) return 'day';
+  if (hour >= 16 && hour <= 18) return 'sunset';
+  return 'night';
+}
+
 export function resolveTimeOfDay(
   timeOfDay?: TimeOfDay,
-  locationTags?: string[]
+  locationTags?: string[],
+  spotTime?: string
 ): TimeOfDay {
   if (timeOfDay) return timeOfDay;
+  const inferred = parseSpotTimeToTimeOfDay(spotTime);
+  if (inferred) return inferred;
   if (locationTags?.includes('夜景')) return 'night';
   return 'day';
 }
@@ -48,20 +92,24 @@ export interface TimeOfDayLighting {
 
 export type LocationBackdropType =
   | 'mountain'
+  | 'town'
   | 'city'
   | 'night-city'
   | 'sea'
   | 'shrine'
+  | 'temple'
   | 'station'
   | 'cafe-entrance'
   | 'cafe-interior';
 
 export const LOCATION_BACKDROP_LABELS: Record<LocationBackdropType, string> = {
   mountain: '山・高原',
+  town: '古都・商店街',
   city: '街並み',
   'night-city': '夜景',
   sea: '海辺',
-  shrine: '神社・お寺',
+  shrine: '神社',
+  temple: 'お寺',
   station: '駅・ホーム',
   'cafe-entrance': 'カフェ入口・外観',
   'cafe-interior': 'カフェ店内',
@@ -73,7 +121,12 @@ export type ShotBackdropCue = Pick<
 > & {
   cameraWorkId?: string;
   shotSize?: ShotSize;
+  spotName?: string;
+  projectTitle?: string;
 };
+
+const HISTORIC_TOWN_REGEX =
+  /鎌倉|小町|長谷|江ノ電|江の島|京都|祇園|嵐山|奈良|金沢|川越|倉敷|尾道|高山|温泉街|商店街|旧市街|路地|下町|食べ歩き/;
 
 export function resolveLocationBackdrop(
   locationTags: string[] | undefined,
@@ -81,6 +134,40 @@ export function resolveLocationBackdrop(
   shot?: ShotBackdropCue
 ): LocationBackdropType {
   if (stageType === 'table') return 'cafe-interior';
+
+  const spotText = shot?.spotName || '';
+  const cueText = `${spotText} ${shot?.shortTitle || ''} ${shot?.text || ''}`;
+  const isHistoricTownTrip = HISTORIC_TOWN_REGEX.test(
+    `${cueText} ${shot?.projectTitle || ''}`
+  );
+
+  if (spotText) {
+    if (/寺|院|観音|大仏|禅|本堂/.test(spotText)) return 'temple';
+    if (/神社|鳥居|参道|稲荷|大社|神宮|八幡宮/.test(spotText)) return 'shrine';
+    if (/駅|ホーム|電車|改札|新幹線/.test(spotText)) return 'station';
+    if (/海|浜|ビーチ|港|海岸|岬|桟橋/.test(spotText)) return 'sea';
+    if (/カフェ|コーヒー|珈琲|喫茶|ベーカリー|レストラン|ランチ|スイーツ/.test(spotText)) {
+      if (
+        stageType === 'street' ||
+        shot?.orientation === 'architecture-space' ||
+        shot?.section === 'intro' ||
+        /入口|外観|入店|店先|テラス/.test(cueText)
+      ) {
+        return 'cafe-entrance';
+      }
+      return 'cafe-interior';
+    }
+    if (/夜景|イルミ|展望|タワー|観覧車/.test(spotText)) return 'night-city';
+    if (/桜|さくら|花見|公園|パーク|山|高原|渓谷|滝|森|森林|湖|川/.test(spotText)) {
+      return 'mountain';
+    }
+    if (HISTORIC_TOWN_REGEX.test(spotText)) {
+      return 'town';
+    }
+    if (/街|通り|市場|渋谷|新宿|浅草|銀座|表参道/.test(spotText)) {
+      return isHistoricTownTrip ? 'town' : 'city';
+    }
+  }
 
   const tags = locationTags || [];
   const allowed = new Set<LocationBackdropType>();
@@ -94,7 +181,10 @@ export function resolveLocationBackdrop(
   if (tags.includes('海')) allowed.add('sea');
   if (tags.includes('街') || tags.includes('ドライブ')) allowed.add('city');
   if (tags.includes('夜景')) allowed.add('night-city');
-  if (tags.includes('神社・お寺')) allowed.add('shrine');
+  if (tags.includes('神社・お寺')) {
+    allowed.add('shrine');
+    allowed.add('temple');
+  }
   if (tags.includes('駅・電車')) allowed.add('station');
   if (tags.includes('カフェ・室内')) {
     allowed.add('cafe-entrance');
@@ -103,7 +193,6 @@ export function resolveLocationBackdrop(
 
   if (allowed.size === 0) return 'mountain';
 
-  const cueText = `${shot?.shortTitle || ''} ${shot?.text || ''}`;
   if (
     (allowed.has('cafe-entrance') || allowed.has('cafe-interior')) &&
     /カフェ|コーヒー|店内|テーブル|窓際|グラス|ラテ|入口|外観|入店|店先|テラス/.test(
@@ -121,7 +210,10 @@ export function resolveLocationBackdrop(
     return 'cafe-interior';
   }
 
-  if (allowed.has('shrine') && /鳥居|神社|お寺|参道/.test(cueText)) {
+  if (allowed.has('temple') && /寺|お寺|院|観音|大仏|本堂/.test(cueText)) {
+    return 'temple';
+  }
+  if (allowed.has('shrine') && /鳥居|神社|参道|八幡宮/.test(cueText)) {
     return 'shrine';
   }
   if (allowed.has('station') && /駅|ホーム|電車|改札/.test(cueText)) {
@@ -133,7 +225,13 @@ export function resolveLocationBackdrop(
   if (allowed.has('night-city') && /夜景|イルミ|ツリー|ネオン/.test(cueText)) {
     return 'night-city';
   }
-  if (allowed.has('city') && /ビル|街|歩道|路地|アーケード/.test(cueText)) {
+  if (
+    allowed.has('city') &&
+    (isHistoricTownTrip || /小町|鎌倉|商店街|旧市街|路地|町並み/.test(cueText))
+  ) {
+    return 'town';
+  }
+  if (allowed.has('city') && /ビル|街|歩道|アーケード/.test(cueText)) {
     return 'city';
   }
 
@@ -141,11 +239,13 @@ export function resolveLocationBackdrop(
     'night-city',
     'mountain',
     'sea',
-    'city',
+    isHistoricTownTrip ? 'town' : 'city',
     'shrine',
+    'temple',
     'station',
   ];
   for (const candidate of outdoorPriority) {
+    if (candidate === 'town' && allowed.has('city')) return 'town';
     if (allowed.has(candidate)) return candidate;
   }
 
@@ -200,9 +300,9 @@ export interface StudioPalette {
 
 export const STUDIO_PALETTES: Record<'light' | 'dark', StudioPalette> = {
   light: {
-    bg: 0xeef3f8,
-    skyTop: '#cfe2f7',
-    skyBottom: '#f4f8fc',
+    bg: 0xcbe5fa,
+    skyTop: '#5ca9e6',
+    skyBottom: '#cbe5fa',
     fogDensity: 0.012,
     floor: 0xf1f4f8,
     gridMinorA: 0xd0dae6,
@@ -283,9 +383,9 @@ export function getTimeOfDayLighting(
   switch (timeOfDay) {
     case 'morning':
       return {
-        skyTop: theme === 'light' ? '#c7dff7' : '#24344d',
-        skyBottom: theme === 'light' ? '#f5efe6' : '#4a5d75',
-        fogColor: theme === 'light' ? 0xeef2f6 : 0x2f3e54,
+        skyTop: theme === 'light' ? '#70b7eb' : '#24344d',
+        skyBottom: theme === 'light' ? '#dceefb' : '#4a5d75',
+        fogColor: theme === 'light' ? 0xd6eaf8 : 0x2f3e54,
         hemiSky: pal.hemiSky,
         hemiGround: pal.hemiGround,
         hemiIntensity: pal.hemiIntensity,
@@ -647,45 +747,6 @@ function addBroadleafTree(
   );
 }
 
-function addSoftClouds(
-  group: THREE.Group,
-  palette: StudioPalette,
-  isNight = false
-) {
-  if (isNight) return;
-  const cloudMat = new THREE.MeshStandardMaterial({
-    color: palette.snow,
-    roughness: 0.95,
-    metalness: 0.0,
-    flatShading: true,
-    transparent: true,
-    opacity: 0.9,
-  });
-  const clusters = [
-    { x: -4.8, y: 5.5, z: -8.5, s: 1.1 },
-    { x: 0.6, y: 6.1, z: -9.8, s: 1.35 },
-    { x: 5.2, y: 5.3, z: -8.2, s: 1.0 },
-  ];
-  for (const c of clusters) {
-    const cg = new THREE.Group();
-    cg.position.set(c.x, c.y, c.z);
-    for (const puff of [
-      { x: -0.55, y: 0, z: 0, r: 0.55 },
-      { x: 0, y: 0.18, z: 0.08, r: 0.72 },
-      { x: 0.6, y: 0.02, z: -0.05, r: 0.52 },
-    ]) {
-      const m = new THREE.Mesh(
-        new THREE.DodecahedronGeometry(puff.r * c.s, 0),
-        cloudMat
-      );
-      m.position.set(puff.x * c.s, puff.y * c.s, puff.z * c.s);
-      m.scale.set(1.3, 0.72, 0.95);
-      cg.add(m);
-    }
-    group.add(cg);
-  }
-}
-
 function addBistroTableSet(
   group: THREE.Group,
   x: number,
@@ -774,23 +835,72 @@ export function applyMannequinAnimation(
   rig: MannequinRig | null,
   walkZ: number,
   progress: number,
-  isMovingShot: boolean
+  isMovingShot: boolean,
+  actorPose?: ActorPose,
+  baseHeadYaw = 0
 ): void {
   if (!rig) return;
-  if (isMovingShot || Math.abs(walkZ) > 0.01) {
+  if (typeof rig.root.userData.baseYawRad !== 'number') {
+    rig.root.userData.baseYawRad = rig.root.rotation.y;
+  }
+  const baseYaw = rig.root.userData.baseYawRad as number;
+  const resolved = resolveActorPoseAngles(actorPose);
+
+  if (!resolved.isCustomPose) {
+    rig.root.rotation.y = baseYaw;
+    rig.root.position.y = 0;
+    rig.headGroup.rotation.x = 0;
+    rig.headGroup.rotation.y = baseHeadYaw;
+    rig.leftArm.rotation.z = 0;
+    rig.rightArm.rotation.z = 0;
+
+    if (isMovingShot || Math.abs(walkZ) > 0.01) {
+      const phase = progress * Math.PI * 2 * 1.4 + walkZ * 2.2;
+      const swing = Math.sin(phase) * 0.42;
+      rig.leftLeg.rotation.x = swing;
+      rig.rightLeg.rotation.x = -swing;
+      rig.leftArm.rotation.x = -swing * 0.72;
+      rig.rightArm.rotation.x = swing * 0.72;
+    } else {
+      const idleSway = Math.sin(progress * Math.PI * 2) * 0.04;
+      rig.leftLeg.rotation.x = 0;
+      rig.rightLeg.rotation.x = 0;
+      rig.leftArm.rotation.x = idleSway;
+      rig.rightArm.rotation.x = -idleSway;
+    }
+    return;
+  }
+
+  rig.root.rotation.y = baseYaw + resolved.bodyYawRad;
+  rig.root.position.y = resolved.hipOffsetY;
+  rig.headGroup.rotation.x = resolved.headPitchRad;
+  rig.headGroup.rotation.y = resolved.hasCustomHeadYaw
+    ? resolved.headYawRad
+    : baseHeadYaw + resolved.headYawRad;
+
+  if (resolved.isWalkingPose) {
     const phase = progress * Math.PI * 2 * 1.4 + walkZ * 2.2;
     const swing = Math.sin(phase) * 0.42;
     rig.leftLeg.rotation.x = swing;
     rig.rightLeg.rotation.x = -swing;
-    rig.leftArm.rotation.x = -swing * 0.72;
-    rig.rightArm.rotation.x = swing * 0.72;
-  } else {
-    const idleSway = Math.sin(progress * Math.PI * 2) * 0.04;
-    rig.leftLeg.rotation.x = 0;
-    rig.rightLeg.rotation.x = 0;
-    rig.leftArm.rotation.x = idleSway;
-    rig.rightArm.rotation.x = -idleSway;
+    rig.leftArm.rotation.x = -swing * 0.72 + resolved.leftArmPitchRad;
+    rig.rightArm.rotation.x = swing * 0.72 + resolved.rightArmPitchRad;
+    rig.leftArm.rotation.z = resolved.leftArmRollRad;
+    rig.rightArm.rotation.z = resolved.rightArmRollRad;
+    return;
   }
+
+  const idleSway = Math.sin(progress * Math.PI * 2) * 0.03;
+  const waveOffset =
+    actorPose?.preset === 'waving'
+      ? Math.sin(progress * Math.PI * 4) * 0.22
+      : 0;
+  rig.leftLeg.rotation.x = resolved.leftLegPitchRad;
+  rig.rightLeg.rotation.x = resolved.rightLegPitchRad;
+  rig.leftArm.rotation.x = resolved.leftArmPitchRad + idleSway;
+  rig.leftArm.rotation.z = resolved.leftArmRollRad;
+  rig.rightArm.rotation.x = resolved.rightArmPitchRad - idleSway;
+  rig.rightArm.rotation.z = resolved.rightArmRollRad + waveOffset;
 }
 
 export function createArticulatedMannequin(
@@ -1220,6 +1330,180 @@ export function createTrajectoryTube(
   return mesh;
 }
 
+export function addStagePathway(
+  stageGroup: THREE.Group,
+  pathStyle: StagePathStyle,
+  pathMat: THREE.Material,
+  edgeMat: THREE.LineBasicMaterial,
+  width = 2.2
+): void {
+  if (pathStyle === 'straight') {
+    const pathGeo = new THREE.PlaneGeometry(width, 14);
+    pathGeo.rotateX(-Math.PI / 2);
+    const pathMesh = new THREE.Mesh(pathGeo, pathMat);
+    pathMesh.position.set(0, 0.005, -2.2);
+    pathMesh.receiveShadow = true;
+    stageGroup.add(pathMesh);
+    return;
+  }
+
+  if (pathStyle === 'curve') {
+    const segments = 14;
+    for (let i = 0; i < segments; i++) {
+      const t = i / (segments - 1);
+      const z = 2.4 - t * 9.8;
+      const x = -Math.pow(t, 1.55) * 2.2;
+      const nextT = Math.min(1, (i + 1) / (segments - 1));
+      const nextZ = 2.4 - nextT * 9.8;
+      const nextX = -Math.pow(nextT, 1.55) * 2.2;
+      const yaw = Math.atan2(nextX - x, nextZ - z);
+
+      const segMesh = new THREE.Mesh(
+        new THREE.BoxGeometry(width, 0.04, 1.05),
+        pathMat
+      );
+      segMesh.position.set(x, 0.02, z);
+      segMesh.rotation.y = yaw;
+      segMesh.receiveShadow = true;
+      stageGroup.add(segMesh);
+    }
+    return;
+  }
+
+  if (pathStyle === 'stairs') {
+    const stepCount = 8;
+    const stepDepth = 0.62;
+    const stepRise = 0.14;
+    for (let i = 0; i < stepCount; i++) {
+      const h = (i + 1) * stepRise;
+      const z = -1.1 - i * stepDepth;
+      addOutlinedMesh(
+        stageGroup,
+        new THREE.BoxGeometry(width + 0.3, h, stepDepth + 0.04),
+        pathMat,
+        edgeMat,
+        [0, h / 2, z],
+        undefined,
+        undefined,
+        true,
+        true
+      );
+    }
+    // 左右の手すり柱
+    for (const side of [-1, 1]) {
+      const railX = side * (width / 2 + 0.18);
+      for (const [pz, py] of [
+        [-1.1, 0.48],
+        [-3.4, 0.9],
+        [-5.5, 1.35],
+      ]) {
+        addOutlinedMesh(
+          stageGroup,
+          new THREE.CylinderGeometry(0.035, 0.04, 0.78, 8),
+          pathMat,
+          edgeMat,
+          [railX, py, pz],
+          undefined,
+          undefined,
+          true,
+          false
+        );
+      }
+    }
+    return;
+  }
+
+  // plaza（広場）
+  const plazaGeo = new THREE.PlaneGeometry(8.2, 10.5);
+  plazaGeo.rotateX(-Math.PI / 2);
+  const plazaMesh = new THREE.Mesh(plazaGeo, pathMat);
+  plazaMesh.position.set(0, 0.005, -1.8);
+  plazaMesh.receiveShadow = true;
+  stageGroup.add(plazaMesh);
+}
+
+export function addForegroundFramingProps(
+  stageGroup: THREE.Group,
+  framing: ForegroundFramingStyle,
+  woodMat: THREE.Material,
+  foliageMat: THREE.Material,
+  trunkMat: THREE.Material,
+  edgeMat: THREE.LineBasicMaterial
+): void {
+  if (framing === 'none') return;
+
+  if (framing === 'gate') {
+    for (const side of [-1, 1]) {
+      addOutlinedMesh(
+        stageGroup,
+        new THREE.BoxGeometry(0.24, 2.55, 0.24),
+        woodMat,
+        edgeMat,
+        [side * 1.38, 1.275, 1.35],
+        undefined,
+        undefined,
+        true,
+        true
+      );
+    }
+    addOutlinedMesh(
+      stageGroup,
+      new THREE.BoxGeometry(3.2, 0.24, 0.3),
+      woodMat,
+      edgeMat,
+      [0, 2.58, 1.35],
+      undefined,
+      undefined,
+      true,
+      false
+    );
+    return;
+  }
+
+  // leaves（手前左右の前ボケ枝葉）
+  const branches: [number, number, number, number][] = [
+    [-1.28, 1.95, 1.15, 0.38],
+    [-1.02, 2.15, 1.08, 0.28],
+    [1.32, 1.65, 1.05, 0.35],
+    [1.08, 1.9, 1.18, 0.26],
+  ];
+  for (const [bx, by, bz, r] of branches) {
+    addOutlinedMesh(
+      stageGroup,
+      new THREE.IcosahedronGeometry(r, 1),
+      foliageMat,
+      edgeMat,
+      [bx, by, bz],
+      undefined,
+      undefined,
+      true,
+      false
+    );
+  }
+  addOutlinedMesh(
+    stageGroup,
+    new THREE.CylinderGeometry(0.035, 0.055, 0.9, 6),
+    trunkMat,
+    edgeMat,
+    [-1.42, 1.65, 1.18],
+    [0, 0, -0.55],
+    undefined,
+    true,
+    false
+  );
+  addOutlinedMesh(
+    stageGroup,
+    new THREE.CylinderGeometry(0.035, 0.055, 0.85, 6),
+    trunkMat,
+    edgeMat,
+    [1.45, 1.4, 1.1],
+    [0, 0, 0.52],
+    undefined,
+    true,
+    false
+  );
+}
+
 export function populateStageProps(
   stageGroup: THREE.Group,
   stageType: StageSceneType,
@@ -1236,7 +1520,12 @@ export function populateStageProps(
   locationTags?: string[],
   shotMeta?: ShotBackdropCue,
   forcedBackdrop?: LocationBackdropType,
-  timeOfDay?: TimeOfDay
+  timeOfDay?: TimeOfDay,
+  stageStyleOptions?: {
+    pathStyle?: StagePathStyle;
+    foregroundFraming?: ForegroundFramingStyle;
+    skipGenericBackdrop?: boolean;
+  }
 ): {
   mainActor: THREE.Group | null;
   partnerActor: THREE.Group | null;
@@ -1253,6 +1542,10 @@ export function populateStageProps(
 
   const backdrop =
     forcedBackdrop || resolveLocationBackdrop(locationTags, stageType, shotMeta);
+  const pathStyle: StagePathStyle = stageStyleOptions?.pathStyle || 'straight';
+  const foregroundFraming: ForegroundFramingStyle =
+    stageStyleOptions?.foregroundFraming || 'none';
+  const skipGenericBackdrop = Boolean(stageStyleOptions?.skipGenericBackdrop);
   const themeMode: 'light' | 'dark' =
     palette === STUDIO_PALETTES.dark ? 'dark' : 'light';
   const effectiveTime = resolveTimeOfDay(timeOfDay, locationTags);
@@ -1372,8 +1665,13 @@ export function populateStageProps(
     stageGroup.add(mainActor);
   }
 
-  // ランドマーク塔（クリスマスツリー・タワー等指定時）
-  if (options.hasLandmark) {
+  // ランドマーク塔（クリスマスツリー・タワー等指定時。神社・お寺の参道や実地図時は置かない）
+  if (
+    options.hasLandmark &&
+    backdrop !== 'shrine' &&
+    backdrop !== 'temple' &&
+    !skipGenericBackdrop
+  ) {
     const landmarkGroup = new THREE.Group();
     const landmarkX = options.isTwoPerson ? 0.6 : options.showPerson ? -0.4 : 0;
     landmarkGroup.position.set(landmarkX, 0, -4.6);
@@ -1426,8 +1724,7 @@ export function populateStageProps(
     stageGroup.add(subActor);
   }
 
-  addSoftClouds(stageGroup, palette, isNight);
-
+  if (!skipGenericBackdrop) {
   if (backdrop === 'cafe-interior') {
     if (stageType === 'table') {
       if (mainActor && partnerActor) {
@@ -2118,16 +2415,14 @@ export function populateStageProps(
     rail.castShadow = true;
     stageGroup.add(rail);
   } else if (backdrop === 'shrine') {
-    // 参道（石畳）
-    const pathGeo = new THREE.PlaneGeometry(2.1, 14);
-    pathGeo.rotateX(-Math.PI / 2);
-    const pathMesh = new THREE.Mesh(
-      pathGeo,
-      new THREE.MeshStandardMaterial({ color: palette.lightProp, roughness: 0.9 })
+    // 参道（直線 / カーブ / 階段 / 広場）
+    addStagePathway(
+      stageGroup,
+      pathStyle,
+      new THREE.MeshStandardMaterial({ color: palette.lightProp, roughness: 0.9 }),
+      edgeMat,
+      2.1
     );
-    pathMesh.position.set(0, 0.005, -2.2);
-    pathMesh.receiveShadow = true;
-    stageGroup.add(pathMesh);
 
     const toriiMat = new THREE.MeshStandardMaterial({
       color: 0xdc2626,
@@ -2255,6 +2550,146 @@ export function populateStageProps(
         );
       }
     }
+  } else if (backdrop === 'temple') {
+    // 境内・石畳参道（お寺のため鳥居は置かない）
+    addStagePathway(
+      stageGroup,
+      pathStyle,
+      new THREE.MeshStandardMaterial({ color: palette.lightProp, roughness: 0.9 }),
+      edgeMat,
+      2.3
+    );
+
+    const roofTileMat = new THREE.MeshStandardMaterial({
+      color: 0x334155,
+      roughness: 0.68,
+      metalness: 0.14,
+      flatShading: true,
+    });
+
+    // 本堂基壇・石段
+    addOutlinedMesh(
+      stageGroup,
+      new THREE.BoxGeometry(5.2, 0.36, 3.0),
+      lightPropMat,
+      edgeMat,
+      [0, 0.18, -7.6],
+      undefined,
+      undefined,
+      true,
+      true
+    );
+    addOutlinedMesh(
+      stageGroup,
+      new THREE.BoxGeometry(2.2, 0.18, 0.55),
+      lightPropMat,
+      edgeMat,
+      [0, 0.09, -5.95],
+      undefined,
+      undefined,
+      true,
+      true
+    );
+
+    // 木造の本堂本体と入母屋風の二段瓦屋根
+    addOutlinedMesh(
+      stageGroup,
+      new THREE.BoxGeometry(4.6, 2.0, 2.4),
+      woodMat,
+      edgeMat,
+      [0, 1.36, -7.6],
+      undefined,
+      undefined,
+      true,
+      true
+    );
+    const hallGlow = new THREE.Mesh(
+      new THREE.BoxGeometry(1.5, 1.25, 0.08),
+      warmAccentMat
+    );
+    hallGlow.position.set(0, 1.15, -6.38);
+    stageGroup.add(hallGlow);
+
+    addOutlinedMesh(
+      stageGroup,
+      new THREE.ConeGeometry(3.85, 1.05, 4),
+      roofTileMat,
+      edgeMat,
+      [0, 2.86, -7.6],
+      [0, Math.PI / 4, 0],
+      undefined,
+      true,
+      false
+    );
+    addOutlinedMesh(
+      stageGroup,
+      new THREE.ConeGeometry(2.4, 0.72, 4),
+      roofTileMat,
+      edgeMat,
+      [0, 3.45, -7.6],
+      [0, Math.PI / 4, 0],
+      undefined,
+      true,
+      false
+    );
+
+    // 参道脇の石灯籠6基
+    for (const lz of [-1.2, -3.1, -5.0]) {
+      for (const side of [-1, 1]) {
+        addOutlinedMesh(
+          stageGroup,
+          new THREE.BoxGeometry(0.28, 0.95, 0.28),
+          lightPropMat,
+          edgeMat,
+          [side * 1.55, 0.48, lz],
+          undefined,
+          undefined,
+          true,
+          false
+        );
+        const lanternGlow = new THREE.Mesh(
+          new THREE.BoxGeometry(0.18, 0.22, 0.18),
+          warmAccentMat
+        );
+        lanternGlow.position.set(side * 1.55, 1.05, lz);
+        stageGroup.add(lanternGlow);
+        addOutlinedMesh(
+          stageGroup,
+          new THREE.ConeGeometry(0.28, 0.2, 4),
+          roofTileMat,
+          edgeMat,
+          [side * 1.55, 1.25, lz],
+          [0, Math.PI / 4, 0],
+          undefined,
+          true,
+          false
+        );
+      }
+    }
+
+    // 境内の木立（参道の左右外側）
+    for (const tz of [-0.6, -2.0, -3.5, -5.0, -6.6]) {
+      for (const side of [-1, 1]) {
+        addLayeredPineTree(
+          stageGroup,
+          side * (2.5 + (Math.abs(tz) % 1.2) * 0.4),
+          tz,
+          1.15,
+          trunkMat,
+          foliageMat,
+          edgeMat
+        );
+        addLayeredPineTree(
+          stageGroup,
+          side * 3.85,
+          tz - 0.6,
+          1.35,
+          trunkMat,
+          foliageMat,
+          edgeMat
+        );
+      }
+    }
   } else if (backdrop === 'station') {
     const platform = addOutlinedMesh(
       stageGroup,
@@ -2356,6 +2791,102 @@ export function populateStageProps(
         win.position.set(1.46, 1.38, cz + wz);
         stageGroup.add(win);
       }
+    }
+  } else if (backdrop === 'town') {
+    // 古都・商店街（鎌倉小町通り等の低層木造町家＋石畳＋遠くの緑の丘）
+    addStagePathway(
+      stageGroup,
+      pathStyle,
+      new THREE.MeshStandardMaterial({
+        color: isNight ? 0x262e3d : 0x94a3b8,
+        roughness: 0.9,
+      }),
+      edgeMat,
+      3.8
+    );
+
+    const roofMat = new THREE.MeshStandardMaterial({
+      color: isNight ? 0x1e293b : 0x334155,
+      roughness: 0.72,
+      flatShading: true,
+    });
+    const norenMat = new THREE.MeshStandardMaterial({
+      color: 0x1d4ed8,
+      roughness: 0.75,
+      flatShading: true,
+    });
+
+    const shops = [
+      { x: -3.2, z: -0.6, w: 1.9, h: 1.85, d: 2.0 },
+      { x: 3.2, z: -1.1, w: 1.9, h: 2.1, d: 2.1 },
+      { x: -3.3, z: -3.4, w: 2.0, h: 2.25, d: 2.2 },
+      { x: 3.3, z: -3.8, w: 2.0, h: 1.8, d: 1.9 },
+      { x: -3.2, z: -6.1, w: 2.1, h: 2.05, d: 2.1 },
+      { x: 3.1, z: -6.3, w: 2.0, h: 2.2, d: 2.0 },
+    ];
+    shops.forEach((s, idx) => {
+      addOutlinedMesh(
+        stageGroup,
+        new THREE.BoxGeometry(s.w, s.h, s.d),
+        idx % 2 === 0 ? creamMat : lightPropMat,
+        edgeMat,
+        [s.x, s.h / 2, s.z],
+        undefined,
+        undefined,
+        true,
+        true
+      );
+      // 切妻・寄棟風の瓦屋根
+      addOutlinedMesh(
+        stageGroup,
+        new THREE.ConeGeometry(Math.max(s.w, s.d) * 0.78, 0.78, 4),
+        roofMat,
+        edgeMat,
+        [s.x, s.h + 0.38, s.z],
+        [0, Math.PI / 4, 0],
+        undefined,
+        true,
+        false
+      );
+      // 軒先の庇・暖簾
+      const signX = s.x > 0 ? s.x - s.w / 2 - 0.14 : s.x + s.w / 2 + 0.14;
+      addOutlinedMesh(
+        stageGroup,
+        new THREE.BoxGeometry(0.28, 0.08, s.d * 0.75),
+        woodMat,
+        edgeMat,
+        [signX, 1.25, s.z],
+        undefined,
+        undefined,
+        true,
+        false
+      );
+      addOutlinedMesh(
+        stageGroup,
+        new THREE.BoxGeometry(0.05, 0.36, 0.75),
+        idx % 2 === 0 ? norenMat : warmAccentMat,
+        edgeMat,
+        [signX, 1.02, s.z],
+        undefined,
+        undefined,
+        true,
+        false
+      );
+    });
+
+    // 遠くに見える穏やかな緑の山並み
+    for (const [hx, hz, hr] of [
+      [-4.2, -10.2, 2.8],
+      [0.2, -10.8, 3.2],
+      [4.5, -10.0, 2.7],
+    ] as [number, number, number][]) {
+      const hill = new THREE.Mesh(
+        new THREE.SphereGeometry(hr, 12, 10),
+        foliageMat
+      );
+      hill.position.set(hx, hr * 0.32, hz);
+      hill.scale.set(1.3, 0.65, 0.85);
+      stageGroup.add(hill);
     }
   } else {
     // 'mountain'（山・高原：イメージ画像レベルの豊かな森林・雪化粧山脈・曲線湖）
@@ -2648,6 +3179,29 @@ export function populateStageProps(
       );
     }
   }
+  }
+
+  if (
+    !skipGenericBackdrop &&
+    pathStyle !== 'straight' &&
+    backdrop !== 'shrine' &&
+    backdrop !== 'temple' &&
+    backdrop !== 'town' &&
+    backdrop !== 'cafe-interior'
+  ) {
+    addStagePathway(stageGroup, pathStyle, lightPropMat, edgeMat, 2.2);
+  }
+
+  if (stageType !== 'table') {
+    addForegroundFramingProps(
+      stageGroup,
+      foregroundFraming,
+      woodMat,
+      foliageMat,
+      trunkMat,
+      edgeMat
+    );
+  }
 
   return {
     mainActor,
@@ -2684,6 +3238,7 @@ export async function bakeProjectStoryboards(
     subject?: string;
     projectPersonCount?: PersonCountMode;
     locationTags?: string[];
+    projectTitle?: string;
     timeOfDay?: TimeOfDay;
     theme: 'light' | 'dark';
     evaluatePose: EvaluateCameraPoseFn;
@@ -2696,9 +3251,14 @@ export async function bakeProjectStoryboards(
 
   const width = options.aspectRatio === '16:9' ? 320 : 180;
   const height = options.aspectRatio === '16:9' ? 180 : 320;
-  const palette = STUDIO_PALETTES[options.theme];
-  const effectiveTime = resolveTimeOfDay(options.timeOfDay, options.locationTags);
-  const lighting = getTimeOfDayLighting(effectiveTime, options.theme);
+  const cgTheme = 'light' as const;
+  void options.theme;
+  const palette = STUDIO_PALETTES[cgTheme];
+  const baseEffectiveTime = resolveTimeOfDay(
+    options.timeOfDay,
+    options.locationTags
+  );
+  const lighting = getTimeOfDayLighting(baseEffectiveTime, cgTheme);
 
   const glCanvas = document.createElement('canvas');
   glCanvas.width = width;
@@ -2734,7 +3294,7 @@ export async function bakeProjectStoryboards(
 
     const studioFloorTex = createProceduralSurfaceTexture(
       'studio',
-      options.theme
+      cgTheme
     );
     const floorGeo = new THREE.PlaneGeometry(34, 34);
     floorGeo.rotateX(-Math.PI / 2);
@@ -2749,13 +3309,12 @@ export async function bakeProjectStoryboards(
     floor.receiveShadow = true;
     scene.add(floor);
 
-    scene.add(
-      new THREE.HemisphereLight(
-        lighting.hemiSky,
-        lighting.hemiGround,
-        lighting.hemiIntensity
-      )
+    const hemiLight = new THREE.HemisphereLight(
+      lighting.hemiSky,
+      lighting.hemiGround,
+      lighting.hemiIntensity
     );
+    scene.add(hemiLight);
 
     const keyLight = new THREE.DirectionalLight(
       lighting.keyColor,
@@ -2785,6 +3344,9 @@ export async function bakeProjectStoryboards(
     const stageGroup = new THREE.Group();
     scene.add(stageGroup);
 
+    const customPropsGroup = new THREE.Group();
+    scene.add(customPropsGroup);
+
     const shotCamera = new THREE.PerspectiveCamera(
       FOCAL_LENGTH_OPTIONS[2].fovDeg,
       width / height,
@@ -2792,16 +3354,46 @@ export async function bakeProjectStoryboards(
       50
     );
 
-    const defaultSky = createSkyGradientTexture(
-      lighting.skyTop,
-      lighting.skyBottom
-    );
-    if (defaultSky) createdSkyTextures.push(defaultSky);
-    const nightSky = createSkyGradientTexture('#0f172a', '#24344d');
-    if (nightSky) createdSkyTextures.push(nightSky);
+    const skyCache = new Map<TimeOfDay | 'night-city', THREE.CanvasTexture>();
+    const getOrCreateSky = (tod: TimeOfDay, isNightCity: boolean) => {
+      const key = isNightCity ? 'night-city' : tod;
+      const existing = skyCache.get(key);
+      if (existing) return existing;
+      const l = getTimeOfDayLighting(tod, cgTheme);
+      const tex = isNightCity
+        ? createSkyGradientTexture('#0f172a', '#24344d')
+        : createSkyGradientTexture(l.skyTop, l.skyBottom);
+      if (tex) {
+        skyCache.set(key, tex);
+        createdSkyTextures.push(tex);
+      }
+      return tex;
+    };
 
     for (let i = 0; i < shots.length; i++) {
       const shot = shots[i];
+      const shotEffectiveTime = resolveTimeOfDay(
+        options.timeOfDay,
+        options.locationTags,
+        shot.spotTime
+      );
+      const shotLighting = getTimeOfDayLighting(
+        shotEffectiveTime,
+        cgTheme
+      );
+      hemiLight.color.setHex(shotLighting.hemiSky);
+      hemiLight.groundColor.setHex(shotLighting.hemiGround);
+      hemiLight.intensity = shotLighting.hemiIntensity;
+      keyLight.color.setHex(shotLighting.keyColor);
+      keyLight.intensity = shotLighting.keyIntensity;
+      keyLight.position.set(
+        shotLighting.keyPos[0],
+        shotLighting.keyPos[1],
+        shotLighting.keyPos[2]
+      );
+      rimLight.color.setHex(shotLighting.rimColor);
+      rimLight.intensity = shotLighting.rimIntensity;
+
       const stageType = shot.stageType || 'person';
       const showPerson = isShotWithPerson(shot, options.subject);
       const isTwoPerson =
@@ -2856,10 +3448,20 @@ export async function bakeProjectStoryboards(
           section: shot.section,
           cameraWorkId: shot.cameraWorkId,
           shotSize: shot.shotSize,
+          spotName: shot.spotName,
+          projectTitle: options.projectTitle,
         },
         undefined,
-        effectiveTime
+        shotEffectiveTime
       );
+
+      disposeObject3D(customPropsGroup);
+      customPropsGroup.clear();
+      const propsForShot =
+        shot.sceneProps ?? buildAutoScenePropsForShot(shot, backdrop);
+      for (const placement of propsForShot) {
+        customPropsGroup.add(createScenePropObject(placement));
+      }
 
       const isMovingShot =
         shot.cameraWorkId === 'tracking-follow' ||
@@ -2867,11 +3469,11 @@ export async function bakeProjectStoryboards(
         shot.cameraWorkId === 'side-walk' ||
         (shot.orientation === 'from-behind' && stageType === 'person');
 
-      const activeSky =
-        backdrop === 'night-city' || effectiveTime === 'night'
-          ? nightSky
-          : defaultSky;
-      scene.background = activeSky || new THREE.Color(lighting.fogColor);
+      const activeSky = getOrCreateSky(
+        shotEffectiveTime,
+        backdrop === 'night-city' || shotEffectiveTime === 'night'
+      );
+      scene.background = activeSky || new THREE.Color(shotLighting.fogColor);
 
       const frames: string[] = [];
       for (const p of [0.05, 0.5, 0.95]) {
@@ -2885,9 +3487,18 @@ export async function bakeProjectStoryboards(
         );
 
         const actorForwardSign = faceBackdrop ? -1 : 1;
-        if (mainHead) mainHead.rotation.y = pose.actorHeadYaw;
-        applyMannequinAnimation(mainRig, pose.actorWalkZ, p, isMovingShot);
+        applyMannequinAnimation(
+          mainRig,
+          pose.actorWalkZ,
+          p,
+          isMovingShot,
+          shot.actorPose,
+          pose.actorHeadYaw
+        );
         applyMannequinAnimation(partnerRig, pose.actorWalkZ, p, isMovingShot);
+        if (mainHead && !shot.actorPose) {
+          mainHead.rotation.y = pose.actorHeadYaw;
+        }
         if (mainActor && stageType !== 'table') {
           mainActor.position.z =
             baseActorZ + pose.actorWalkZ * actorForwardSign;

@@ -12,6 +12,16 @@ export type SpotWeight = 'main' | 'bridge' | 'skip';
 export type FocusTarget = 'subject' | 'background' | 'foreground';
 export type PersonCountMode = 1 | 2;
 export type TimeOfDay = 'morning' | 'day' | 'sunset' | 'night';
+export type StagePathStyle = 'straight' | 'curve' | 'stairs' | 'plaza';
+export type ForegroundFramingStyle = 'none' | 'gate' | 'leaves';
+export type AvenueTreeStyle = 'green' | 'ginkgo' | 'sakura';
+
+export interface StageEnvDecor {
+  avenueTrees?: AvenueTreeStyle | null;
+  avenueLamps?: boolean;
+  forestFill?: boolean;
+  removedItemIds?: string[];
+}
 
 export type SubjectOrientation =
   | 'landscape-only'
@@ -113,6 +123,58 @@ export interface SpotPlanItem {
   recommendedPeakWindow?: string;
 }
 
+export type ActorPosePreset =
+  | 'auto'
+  | 'standing'
+  | 'looking-up'
+  | 'walking'
+  | 'sitting'
+  | 'pointing'
+  | 'waving';
+
+export interface ActorPose {
+  preset?: ActorPosePreset;
+  bodyYawDeg?: number;
+  headPitchDeg?: number;
+  headYawDeg?: number;
+  leftArmPitchDeg?: number;
+  leftArmRollDeg?: number;
+  rightArmPitchDeg?: number;
+  rightArmRollDeg?: number;
+}
+
+export type ScenePropCategory = '自然' | '街・公園' | '建物' | '室内・カフェ' | '乗り物・小物';
+
+export type ScenePropId =
+  | 'sakura-tree'
+  | 'green-tree'
+  | 'pine-tree'
+  | 'park-bench'
+  | 'street-lamp'
+  | 'torii'
+  | 'chapel-building'
+  | 'japanese-hall'
+  | 'building-box'
+  | 'desk'
+  | 'cafe-table'
+  | 'chair'
+  | 'car'
+  | 'bicycle'
+  | 'camera-tripod'
+  | 'custom-glb';
+
+export interface ScenePropPlacement {
+  id: string;
+  propId: ScenePropId;
+  label?: string;
+  x: number;
+  y: number;
+  z: number;
+  rotationYDeg: number;
+  scale: number;
+  customGlbId?: string;
+}
+
 export interface PlannedShot {
   id: string;
   templateId: string;
@@ -137,6 +199,15 @@ export interface PlannedShot {
   focusTarget?: FocusTarget;
   hasLandmarkBackdrop?: boolean;
   cameraAdjust?: CameraAdjustment;
+  actorPose?: ActorPose;
+  sceneProps?: ScenePropPlacement[];
+  facingAzimuthDeg?: number;
+  spotLat?: number;
+  spotLng?: number;
+  stagePathStyle?: StagePathStyle;
+  foregroundFraming?: ForegroundFramingStyle;
+  envDecor?: StageEnvDecor;
+  backdropOverride?: string;
   spotName?: string;
   spotTime?: string;
   energyLevel?: 'low' | 'mid' | 'high';

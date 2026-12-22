@@ -55,6 +55,14 @@ describe('OtoConte WebMCP integration', () => {
         ok: true,
         message: 'replaced',
       })),
+      setActorPose: vi.fn(() => ({
+        ok: true,
+        message: 'pose updated',
+      })),
+      setSceneProps: vi.fn(() => ({
+        ok: true,
+        message: 'props updated',
+      })),
     };
   }
 
@@ -65,12 +73,14 @@ describe('OtoConte WebMCP integration', () => {
     expect(getModelContext()).toBeNull();
     const res = registerOtoConteWebMcpTools(createMockHandlers());
     expect(res.supported).toBe(false);
-    expect(res.toolNames.length).toBe(9);
+    expect(res.toolNames.length).toBe(11);
     expect(res.toolNames).toContain('create_project');
+    expect(res.toolNames).toContain('set_actor_pose');
+    expect(res.toolNames).toContain('set_scene_props');
     expect(() => res.cleanup()).not.toThrow();
   });
 
-  it('registers all 9 tools on document.modelContext, executes them, and unregisters on cleanup', async () => {
+  it('registers all 11 tools on document.modelContext, executes them, and unregisters on cleanup', async () => {
     const registered = new Map<string, WebMcpToolDefinition>();
     const unregisterSpy = vi.fn((name: string) => {
       registered.delete(name);
@@ -90,7 +100,7 @@ describe('OtoConte WebMCP integration', () => {
     const res = registerOtoConteWebMcpTools(handlers);
 
     expect(res.supported).toBe(true);
-    expect(registered.size).toBe(9);
+    expect(registered.size).toBe(11);
     expect(registered.has('create_project')).toBe(true);
     expect(registered.has('get_storyboard')).toBe(true);
     expect(registered.has('update_shot')).toBe(true);
@@ -143,9 +153,36 @@ describe('OtoConte WebMCP integration', () => {
     expect(parsedSwitch.ok).toBe(true);
     expect(handlers.switchBoardTab).toHaveBeenCalledWith('practice');
 
+    // set_actor_pose と set_scene_props で「桜を見上げる人」を再現できること
+    await registered.get('set_actor_pose')!.execute({
+      shotIndex: 1,
+      preset: 'looking-up',
+      headPitchDeg: -32,
+    });
+    expect(handlers.setActorPose).toHaveBeenCalledWith(1, {
+      preset: 'looking-up',
+      headPitchDeg: -32,
+    });
+
+    await registered.get('set_scene_props')!.execute({
+      shotIndex: 1,
+      props: [{ propId: 'sakura-tree', x: 1.2, z: -1.8, scale: 1.2 }],
+    });
+    expect(handlers.setSceneProps).toHaveBeenCalledWith(1, [
+      {
+        propId: 'sakura-tree',
+        label: undefined,
+        x: 1.2,
+        y: 0,
+        z: -1.8,
+        rotationYDeg: 0,
+        scale: 1.2,
+      },
+    ]);
+
     // クリーンアップで全ツール解除されること
     res.cleanup();
-    expect(unregisterSpy).toHaveBeenCalledTimes(9);
+    expect(unregisterSpy).toHaveBeenCalledTimes(11);
     expect(registered.size).toBe(0);
   });
 
@@ -158,6 +195,6 @@ describe('OtoConte WebMCP integration', () => {
 
     const res = registerOtoConteWebMcpTools(createMockHandlers());
     expect(res.supported).toBe(true);
-    expect(registerSpy).toHaveBeenCalledTimes(9);
+    expect(registerSpy).toHaveBeenCalledTimes(11);
   });
 });

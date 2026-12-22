@@ -1,4 +1,6 @@
 import {
+  ActorPose,
+  ActorPosePreset,
   AspectRatio,
   CameraAdjustment,
   CameraAngleType,
@@ -9,6 +11,7 @@ import {
   PatternKey,
   PersonCountMode,
   Project,
+  ScenePropId,
   ShotSize,
   SubjectOrientation,
   TimeOfDay,
@@ -102,6 +105,22 @@ export interface WebMcpHandlers {
   splitShotAt: (sec: number) => { ok: boolean; message: string };
   switchBoardTab: (tab: BoardTab) => { ok: boolean; message: string };
   replaceAllShots: (rawShots: unknown[]) => { ok: boolean; message: string };
+  setActorPose: (
+    shotIndex1Based: number,
+    pose: ActorPose | undefined
+  ) => { ok: boolean; message: string };
+  setSceneProps: (
+    shotIndex1Based: number,
+    props: Array<{
+      propId: ScenePropId;
+      label?: string;
+      x?: number;
+      y?: number;
+      z?: number;
+      rotationYDeg?: number;
+      scale?: number;
+    }>
+  ) => { ok: boolean; message: string };
 }
 
 /**
@@ -369,6 +388,8 @@ export function registerOtoConteWebMcpTools(
             angle: s.angle,
             cameraWorkId: s.cameraWorkId,
             cameraWorkName: s.cameraWorkName,
+            actorPose: s.actorPose ?? null,
+            sceneProps: s.sceneProps ?? [],
             done: s.done,
           };
         });
@@ -462,7 +483,6 @@ export function registerOtoConteWebMcpTools(
               'zoom-in',
               'zoom-out',
               'pedestal-down',
-              'whip-pan',
               'handheld',
               'dolly-zoom',
             ],
@@ -616,6 +636,134 @@ export function registerOtoConteWebMcpTools(
       execute: async (args) => {
         const raw = Array.isArray(args.shots) ? args.shots : [];
         return textResult(handlers.replaceAllShots(raw));
+      },
+    },
+    {
+      name: 'set_actor_pose',
+      description:
+        '指定した番号（1始まり）のカットの3D人物マネキンのポーズ（「桜を見上げる」等）を設定・調整します。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          shotIndex: { type: 'number', description: '対象のカット番号（1始まり）' },
+          preset: {
+            type: 'string',
+            enum: [
+              'auto',
+              'standing',
+              'looking-up',
+              'walking',
+              'sitting',
+              'pointing',
+              'waving',
+            ],
+            description: '基本ポーズ（looking-up=見上げる、sitting=座る、pointing=指さす等）',
+          },
+          bodyYawDeg: { type: 'number', description: '体の向き角度 (-180〜180)' },
+          headPitchDeg: {
+            type: 'number',
+            description: '頭の上下角度 (-45〜45、負の値で見上げる)',
+          },
+          headYawDeg: { type: 'number', description: '頭の左右角度 (-70〜70)' },
+          leftArmPitchDeg: { type: 'number', description: '左腕の前後 (-160〜60)' },
+          leftArmRollDeg: { type: 'number', description: '左腕の開き (0〜80)' },
+          rightArmPitchDeg: { type: 'number', description: '右腕の前後 (-160〜60)' },
+          rightArmRollDeg: { type: 'number', description: '右腕の開き (-80〜0)' },
+        },
+        required: ['shotIndex'],
+      },
+      execute: async (args) => {
+        const idx = Number(args.shotIndex);
+        const pose: ActorPose = {};
+        if (typeof args.preset === 'string') {
+          pose.preset = args.preset as ActorPosePreset;
+        }
+        if (args.bodyYawDeg !== undefined) pose.bodyYawDeg = Number(args.bodyYawDeg);
+        if (args.headPitchDeg !== undefined) pose.headPitchDeg = Number(args.headPitchDeg);
+        if (args.headYawDeg !== undefined) pose.headYawDeg = Number(args.headYawDeg);
+        if (args.leftArmPitchDeg !== undefined) {
+          pose.leftArmPitchDeg = Number(args.leftArmPitchDeg);
+        }
+        if (args.leftArmRollDeg !== undefined) {
+          pose.leftArmRollDeg = Number(args.leftArmRollDeg);
+        }
+        if (args.rightArmPitchDeg !== undefined) {
+          pose.rightArmPitchDeg = Number(args.rightArmPitchDeg);
+        }
+        if (args.rightArmRollDeg !== undefined) {
+          pose.rightArmRollDeg = Number(args.rightArmRollDeg);
+        }
+        const hasOverrides = Object.keys(pose).some((k) => k !== 'preset');
+        const effectivePose =
+          pose.preset === 'auto' && !hasOverrides ? undefined : pose;
+        return textResult(handlers.setActorPose(idx, effectivePose));
+      },
+    },
+    {
+      name: 'set_scene_props',
+      description:
+        '指定した番号（1始まり）のカットの3D空間に桜の木・ベンチ・街灯・デスク等のオブジェクトを配置します。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          shotIndex: { type: 'number', description: '対象のカット番号（1始まり）' },
+          props: {
+            type: 'array',
+            description: '配置するオブジェクト配列（空配列で全削除）',
+            items: {
+              type: 'object',
+              properties: {
+                propId: {
+                  type: 'string',
+                  enum: [
+                    'sakura-tree',
+                    'green-tree',
+                    'pine-tree',
+                    'park-bench',
+                    'street-lamp',
+                    'torii',
+                    'chapel-building',
+                    'japanese-hall',
+                    'building-box',
+                    'desk',
+                    'cafe-table',
+                    'chair',
+                    'car',
+                    'bicycle',
+                    'camera-tripod',
+                  ],
+                },
+                label: { type: 'string' },
+                x: { type: 'number', description: '左右位置 (-6〜6m)' },
+                y: { type: 'number', description: '高さ (0〜3m)' },
+                z: { type: 'number', description: '前後位置 (-6〜6m、負が被写体の奥)' },
+                rotationYDeg: { type: 'number', description: '水平回転 (-180〜180°)' },
+                scale: { type: 'number', description: '大きさ倍率 (0.3〜2.5)' },
+              },
+              required: ['propId'],
+            },
+          },
+        },
+        required: ['shotIndex', 'props'],
+      },
+      execute: async (args) => {
+        const idx = Number(args.shotIndex);
+        const rawProps = Array.isArray(args.props) ? args.props : [];
+        const normalized = rawProps
+          .filter((item): item is Record<string, unknown> =>
+            Boolean(item && typeof item === 'object' && typeof (item as Record<string, unknown>).propId === 'string')
+          )
+          .map((item) => ({
+            propId: item.propId as ScenePropId,
+            label: typeof item.label === 'string' ? item.label : undefined,
+            x: item.x !== undefined ? Number(item.x) : 0,
+            y: item.y !== undefined ? Number(item.y) : 0,
+            z: item.z !== undefined ? Number(item.z) : -1.5,
+            rotationYDeg:
+              item.rotationYDeg !== undefined ? Number(item.rotationYDeg) : 0,
+            scale: item.scale !== undefined ? Number(item.scale) : 1.0,
+          }));
+        return textResult(handlers.setSceneProps(idx, normalized));
       },
     },
   ];
