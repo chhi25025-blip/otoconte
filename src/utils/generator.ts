@@ -179,6 +179,7 @@ const PERSON_ONLY_CAMERA_WORKS = new Set([
   'tracking-side',
   'tracking-behind',
   'frame-in-out',
+  'table-across',
 ]);
 
 const ZOOM_CAMERA_WORKS = new Set(['zoom-in', 'zoom-out', 'dolly-zoom']);

@@ -77,7 +77,6 @@ import {
   AspectRatio,
   CameraAdjustment,
   CameraLensSpec,
-  EmotionCurveType,
   FocalLengthOption,
   ForegroundFramingStyle,
   MotionIntensity,
@@ -910,7 +909,6 @@ export function App() {
     'シネマティック',
   ]);
   const [formTone, setFormTone] = useState<ToneType>('neutral');
-  const [formCurve, setFormCurve] = useState<EmotionCurveType>('deepen');
   const [formMotionIntensity, setFormMotionIntensity] =
     useState<MotionIntensity>('medium');
 
@@ -1878,7 +1876,7 @@ export function App() {
     const fullDur = formFullDurationSec || 180;
     const peaks =
       formFullPeaks ||
-      generateSyntheticWaveform(fullDur, fullDur * 0.45, formCurve, 240);
+      generateSyntheticWaveform(fullDur, fullDur * 0.45, 'deepen', 240);
     const sliced = sliceWaveformForTrimRange(
       peaks,
       fullDur,
@@ -1911,7 +1909,7 @@ export function App() {
 
     const peaks =
       formWaveformPeaks ||
-      generateSyntheticWaveform(safeDuration, effectiveClimax, formCurve);
+      generateSyntheticWaveform(safeDuration, effectiveClimax, 'deepen');
 
     const input: GenerationInput = {
       title: formTitle.trim() || '無題の撮影プラン',
@@ -1935,7 +1933,7 @@ export function App() {
       climaxDropSec: effectiveClimax,
       emotions: formEmotions.length > 0 ? formEmotions : ['シネマティック'],
       tone: formTone,
-      emotionCurve: formCurve,
+      emotionCurve: 'deepen',
       motionIntensity: formMotionIntensity,
       spots: formScopeMode === 'multi-spot' ? importedSpots : undefined,
       tripDate: formScopeMode === 'multi-spot' ? importedTripDate : undefined,
@@ -2409,6 +2407,8 @@ export function App() {
   const handleChangeShotCameraWork = (shotId: string, newCwId: string) => {
     const cw = getCameraWorkById(newCwId);
     updateActiveProject((proj) => {
+      const isNonPersonProject =
+        proj.subject === '風景のみ' || proj.subject === 'モノ・商品';
       const nextShots = proj.shots.map((s) =>
         s.id === shotId
           ? {
@@ -2416,6 +2416,14 @@ export function App() {
               cameraWorkId: cw.id,
               cameraWorkName: cw.name,
               cameraWorkReason: `${SECTION_META[s.section].label} → ${cw.name}`,
+              ...(cw.id === 'table-across' && !isNonPersonProject
+                ? {
+                    includesPerson: true,
+                    orientation: 'front-view' as const,
+                    angle: 'eye-level' as const,
+                    stageType: 'person' as const,
+                  }
+                : {}),
             }
           : s
       );
@@ -3721,7 +3729,7 @@ export function App() {
                   generateSyntheticWaveform(
                     formFullDurationSec,
                     formFullDurationSec * 0.45,
-                    formCurve,
+                    'deepen',
                     160
                   )
                 }
@@ -4178,7 +4186,7 @@ export function App() {
                 })}
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
                 <div>
                   <label className="block text-xs text-zinc-500 mb-1">
                     曲トーン
@@ -4205,24 +4213,6 @@ export function App() {
                       </button>
                     ))}
                   </div>
-                </div>
-
-                <div>
-                  <label className="block text-xs text-zinc-500 mb-1">
-                    感情カーブ
-                  </label>
-                  <select
-                    value={formCurve}
-                    onChange={(e) =>
-                      setFormCurve(e.target.value as EmotionCurveType)
-                    }
-                    className="w-full bg-white/60 dark:bg-white/[0.07] border border-slate-900/[0.12] dark:border-white/[0.14] rounded-lg px-2.5 py-1.5 text-xs text-zinc-800 dark:text-zinc-100 dark:[&>option]:bg-zinc-900 dark:[&>option]:text-zinc-100"
-                  >
-                    <option value="deepen">後半ほど深く寄る</option>
-                    <option value="wave">サビ前に静の谷</option>
-                    <option value="flat">一定トーン</option>
-                    <option value="light-ending">最後に光が差す</option>
-                  </select>
                 </div>
 
                 <div>

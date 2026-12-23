@@ -84,6 +84,7 @@ import {
   recenterOsmSnapshot,
 } from '../utils/osmMapScene';
 import {
+  animateSceneProps,
   buildAutoScenePropsForShot,
   createScenePropObject,
   isBuildingPropId,
@@ -407,6 +408,20 @@ export function evaluateCameraWorkPose(
     }
   }
 
+  // 対面テーブル越し（カフェ・レストランの向かい席から正面に座る相手を映す）
+  if (cameraWorkId === 'table-across') {
+    baseAzimuth = 0.06;
+    camY = shotSize === '寄り' || shotSize === '超寄り' ? 1.22 : 1.18;
+    targetY =
+      shotSize === '寄り' || shotSize === '超寄り'
+        ? 1.2
+        : shotSize === '引き' || shotSize === '超引き'
+          ? 1.06
+          : 1.13;
+    dist = THREE.MathUtils.clamp(dist * 0.72, 1.32, 2.35);
+    lookAt.set(0, targetY, 0);
+  }
+
   // 実地図3Dモード時はカメラの勝手な斜めオフセットを0にし、ロケハンマップで指定した正面(-Z)へ一致させる
   if (alignForwardToHeading) {
     baseAzimuth = 0;
@@ -533,6 +548,11 @@ export function evaluateCameraWorkPose(
     case 'fix': {
       const breath = Math.sin(p * Math.PI * 2) * 0.007;
       camPos.y += breath;
+      break;
+    }
+    case 'table-across': {
+      camPos.x += Math.sin(p * Math.PI * 2) * 0.015;
+      camPos.y += Math.sin(p * Math.PI * 2) * 0.006;
       break;
     }
     case 'rack-focus': {
@@ -1051,6 +1071,7 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
   const showSubActor =
     showPerson &&
     !isTwoPerson &&
+    shot.cameraWorkId !== 'table-across' &&
     (shot.orientation === 'over-shoulder' ||
       subject === '恋人・パートナー' ||
       subject === '友達');
@@ -1919,38 +1940,55 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
       }
 
       const actorForwardSign = params.faceBackdrop ? -1 : 1;
+      const effectiveActorPose =
+        curShot.actorPose ??
+        (curShot.cameraWorkId === 'table-across'
+          ? { preset: 'sitting' as const }
+          : undefined);
       applyMannequinAnimation(
         engine.mainRig,
         pose.actorWalkZ,
         p,
         engine.isMovingShot,
-        curShot.actorPose,
+        effectiveActorPose,
         pose.actorHeadYaw
       );
       applyMannequinAnimation(
         engine.partnerRig,
         pose.actorWalkZ,
         p,
-        engine.isMovingShot
+        engine.isMovingShot,
+        effectiveActorPose
       );
       if (engine.mainActor && curStageType !== 'table') {
         engine.mainActor.position.z =
           engine.baseActorZ + pose.actorWalkZ * actorForwardSign;
-        engine.mainActor.position.y = getWorldGroundY(
-          engine.mainActor.position.x,
-          engine.mainActor.position.z,
-          params
-        );
+        const mainPoseY = (engine.mainActor.userData.poseOffsetY as number) || 0;
+        engine.mainActor.position.y =
+          getWorldGroundY(
+            engine.mainActor.position.x,
+            engine.mainActor.position.z,
+            params
+          ) + mainPoseY;
       }
       if (engine.partnerActor && curStageType !== 'table') {
         engine.partnerActor.position.z =
           engine.baseActorZ + pose.actorWalkZ * actorForwardSign;
-        engine.partnerActor.position.y = getWorldGroundY(
-          engine.partnerActor.position.x,
-          engine.partnerActor.position.z,
-          params
-        );
+        const partnerPoseY =
+          (engine.partnerActor.userData.poseOffsetY as number) || 0;
+        engine.partnerActor.position.y =
+          getWorldGroundY(
+            engine.partnerActor.position.x,
+            engine.partnerActor.position.z,
+            params
+          ) + partnerPoseY;
       }
+      animateSceneProps(
+        engine.customPropsGroup,
+        p,
+        curShot.durationSec || 3,
+        (x, z) => getWorldGroundY(x, z, params)
+      );
 
       if (virtualPose) {
         const camGroundY = getWorldGroundY(
@@ -3040,6 +3078,14 @@ export const CameraWorkStudio3D: React.FC<CameraWorkStudio3DProps> = ({
         const obj = engine.customPropsGroup.getObjectByName(drag.propId);
         if (obj) {
           obj.position.set(nx, item.y + groundY, nz);
+          const walkAnim = obj.userData.personWalkAnim as
+            | { baseX: number; baseY: number; baseZ: number }
+            | undefined;
+          if (walkAnim) {
+            walkAnim.baseX = nx;
+            walkAnim.baseY = item.y;
+            walkAnim.baseZ = nz;
+          }
         }
         engine.selectionRingMesh.position.set(nx, groundY + 0.08, nz);
         engine.selectionRingMesh.visible = true;

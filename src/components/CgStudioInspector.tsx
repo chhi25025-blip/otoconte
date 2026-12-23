@@ -15,6 +15,7 @@ import {
   ActorPose,
   ActorPosePreset,
   AvenueTreeStyle,
+  PersonPropTone,
   ScenePropCategory,
   ScenePropId,
   ScenePropPlacement,
@@ -27,10 +28,12 @@ import {
 } from '../utils/aiSceneImport';
 import {
   ACTOR_POSE_PRESETS,
+  PERSON_PROP_IDS,
   SCENE_PROP_CATALOG,
   SCENE_PROP_CATEGORIES,
   getScenePropLabel,
   isBuildingPropId,
+  isPersonPropId,
   registerCustomGlbFile,
 } from '../utils/scenePropsCatalog';
 
@@ -99,6 +102,7 @@ export const CgStudioInspector: React.FC<CgStudioInspectorProps> = ({
   const [selectedCategory, setSelectedCategory] = useState<
     ScenePropCategory | 'すべて'
   >('すべて');
+  const [newPersonTone, setNewPersonTone] = useState<PersonPropTone>('bright');
   const [internalSelectedPropId, setInternalSelectedPropId] = useState<
     string | null
   >(activeProps[0]?.id ?? null);
@@ -145,6 +149,7 @@ export const CgStudioInspector: React.FC<CgStudioInspectorProps> = ({
 
   const handleAddCatalogProp = (propId: Exclude<ScenePropId, 'custom-glb'>) => {
     const isBldg = isBuildingPropId(propId);
+    const isPerson = isPersonPropId(propId);
     const offsetIdx = activeProps.length % 5;
     const xOffsets = [0, 1.3, -1.3, 2.2, -2.2];
     const zOffsets = [-1.6, -1.2, -1.4, -2.0, -2.0];
@@ -156,6 +161,7 @@ export const CgStudioInspector: React.FC<CgStudioInspectorProps> = ({
       z: isBldg ? -18 : zOffsets[offsetIdx],
       rotationYDeg: 0,
       scale: 1.0,
+      ...(isPerson ? { personTone: newPersonTone } : {}),
     };
     const next = [...activeProps, newItem];
     onUpdateSceneProps(shotId, next);
@@ -194,7 +200,12 @@ export const CgStudioInspector: React.FC<CgStudioInspectorProps> = ({
   };
 
   const updateSelectedPlacement = (
-    patch: Partial<Pick<ScenePropPlacement, 'x' | 'y' | 'z' | 'rotationYDeg' | 'scale'>>
+    patch: Partial<
+      Pick<
+        ScenePropPlacement,
+        'propId' | 'personTone' | 'x' | 'y' | 'z' | 'rotationYDeg' | 'scale'
+      >
+    >
   ) => {
     if (!selectedPlacement) return;
     const next = activeProps.map((item) =>
@@ -485,6 +496,38 @@ export const CgStudioInspector: React.FC<CgStudioInspectorProps> = ({
                 ))}
               </div>
 
+              {(selectedCategory === 'すべて' || selectedCategory === '人物') && (
+                <div className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg bg-white/50 dark:bg-white/[0.05] border border-slate-900/[0.10] dark:border-white/[0.10]">
+                  <span className="text-[11px] text-zinc-600 dark:text-zinc-300 shrink-0">
+                    人物の色
+                  </span>
+                  <div className="inline-flex items-center p-0.5 rounded-md bg-slate-900/[0.06] dark:bg-white/[0.08] border border-slate-900/[0.10] dark:border-white/[0.12] text-[10px]">
+                    <button
+                      type="button"
+                      onClick={() => setNewPersonTone('bright')}
+                      className={`px-2 py-0.5 rounded font-medium transition ${
+                        newPersonTone === 'bright'
+                          ? 'bg-white/95 dark:bg-white/[0.18] text-zinc-900 dark:text-white shadow-xs'
+                          : 'text-zinc-600 dark:text-zinc-300'
+                      }`}
+                    >
+                      明るい色
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setNewPersonTone('extra')}
+                      className={`px-2 py-0.5 rounded font-medium transition ${
+                        newPersonTone === 'extra'
+                          ? 'bg-white/95 dark:bg-white/[0.18] text-zinc-900 dark:text-white shadow-xs'
+                          : 'text-zinc-600 dark:text-zinc-300'
+                      }`}
+                    >
+                      グレー（エキストラ）
+                    </button>
+                  </div>
+                </div>
+              )}
+
               <div className="grid grid-cols-3 gap-1.5">
                 {filteredCatalog.map((item) => (
                   <button
@@ -562,8 +605,16 @@ export const CgStudioInspector: React.FC<CgStudioInspectorProps> = ({
                         }`}
                         onClick={() => setSelectedPropInstanceId(item.id)}
                       >
-                        <span className="truncate font-medium">
-                          {getScenePropLabel(item.propId, item.label)}
+                        <span className="inline-flex items-center gap-1.5 min-w-0">
+                          <span className="truncate font-medium">
+                            {getScenePropLabel(item.propId, item.label)}
+                          </span>
+                          {isPersonPropId(item.propId) &&
+                            item.personTone === 'extra' && (
+                              <span className="px-1.5 py-0.5 rounded text-[9px] font-medium bg-slate-900/[0.09] dark:bg-white/[0.12] text-zinc-600 dark:text-zinc-300 shrink-0">
+                                グレー
+                              </span>
+                            )}
                         </span>
                         <button
                           type="button"
@@ -586,14 +637,82 @@ export const CgStudioInspector: React.FC<CgStudioInspectorProps> = ({
             {/* 選択中オブジェクトの位置・向き・サイズ調整 */}
             {selectedPlacement && (() => {
               const isSelectedBldg = isBuildingPropId(selectedPlacement.propId);
+              const isSelectedPerson = isPersonPropId(selectedPlacement.propId);
               return (
-              <div className="space-y-2.5 pt-2 border-t border-zinc-200 dark:border-zinc-800">
+              <div className="space-y-2.5 pt-2 border-t border-slate-900/[0.09] dark:border-white/[0.10]">
                 <span className="font-semibold text-zinc-900 dark:text-zinc-100 block">
-                  選択中の配置調整{isSelectedBldg ? '（建物）' : ''}
+                  選択中の配置調整
+                  {isSelectedBldg ? '（建物）' : isSelectedPerson ? '（人物）' : ''}
                 </span>
                 <p className="text-[10px] text-zinc-500 dark:text-zinc-400">
                   3Dドラッグで移動 / ←→で回転 / ↑↓でサイズ変更
                 </p>
+
+                {isSelectedPerson && (
+                  <div className="space-y-2 pb-1">
+                    <div className="space-y-1">
+                      <span className="text-[11px] text-zinc-600 dark:text-zinc-300 block">
+                        人物の色
+                      </span>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            updateSelectedPlacement({ personTone: 'bright' })
+                          }
+                          className={`px-2 py-1 rounded-lg text-[11px] font-medium border transition ${
+                            (selectedPlacement.personTone ?? 'bright') === 'bright'
+                              ? 'bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 border-zinc-900 dark:border-zinc-100'
+                              : 'bg-white/65 dark:bg-white/[0.09] border-slate-900/[0.15] dark:border-white/[0.15] text-zinc-800 dark:text-zinc-100 hover:bg-white/95 dark:hover:bg-white/[0.16]'
+                          }`}
+                        >
+                          明るい色
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            updateSelectedPlacement({ personTone: 'extra' })
+                          }
+                          className={`px-2 py-1 rounded-lg text-[11px] font-medium border transition ${
+                            selectedPlacement.personTone === 'extra'
+                              ? 'bg-slate-600 dark:bg-slate-500 text-white border-slate-600 dark:border-slate-400'
+                              : 'bg-white/65 dark:bg-white/[0.09] border-slate-900/[0.15] dark:border-white/[0.15] text-zinc-800 dark:text-zinc-100 hover:bg-white/95 dark:hover:bg-white/[0.16]'
+                          }`}
+                        >
+                          グレー（エキストラ）
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="space-y-1">
+                      <span className="text-[11px] text-zinc-600 dark:text-zinc-300 block">
+                        ポーズ変更
+                      </span>
+                      <div className="grid grid-cols-3 gap-1">
+                        {PERSON_PROP_IDS.map((pid) => {
+                          const label = getScenePropLabel(pid).replace(/人$/, '');
+                          const active = selectedPlacement.propId === pid;
+                          return (
+                            <button
+                              key={pid}
+                              type="button"
+                              onClick={() =>
+                                updateSelectedPlacement({ propId: pid })
+                              }
+                              className={`px-1.5 py-1 rounded-md text-[10px] font-medium border transition ${
+                                active
+                                  ? 'bg-amber-500 text-zinc-950 border-amber-500 font-semibold'
+                                  : 'bg-white/65 dark:bg-white/[0.09] border-slate-900/[0.14] dark:border-white/[0.14] text-zinc-700 dark:text-zinc-200 hover:bg-white/95 dark:hover:bg-white/[0.16]'
+                              }`}
+                            >
+                              {label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </div>
+                )}
 
                 <label className="space-y-1 block">
                   <div className="flex justify-between text-zinc-600 dark:text-zinc-300">

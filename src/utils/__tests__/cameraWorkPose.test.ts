@@ -281,4 +281,32 @@ describe('evaluateCameraWorkPose physical limits & FOV-relative motion', () => {
     expect(pose.lookAt.z).toBeLessThan(pose.camPos.z);
     expect(pose.camPos.z).toBeLessThanOrEqual(3.25);
   });
+
+  it('frames a seated person from across the cafe table for table-across camera work', () => {
+    const shot = createMockShot({
+      cameraWorkId: 'table-across',
+      shotSize: 'ミドル',
+      focalLength: '35mm',
+      orientation: 'front-view',
+      angle: 'eye-level',
+      stageType: 'person',
+      includesPerson: true,
+    });
+
+    const pose = evaluateCameraWorkPose(shot, 'person', 0.5, true, false);
+    expect(pose.camPos.y).toBeGreaterThanOrEqual(1.1);
+    expect(pose.camPos.y).toBeLessThanOrEqual(1.3);
+    expect(pose.camPos.z).toBeGreaterThanOrEqual(1.25);
+    expect(pose.lookAt.z).toBe(0);
+
+    const backdrop = resolveLocationBackdrop(['海'], 'person', {
+      shortTitle: shot.shortTitle,
+      text: shot.text,
+      orientation: shot.orientation,
+      section: shot.section,
+      cameraWorkId: shot.cameraWorkId,
+      shotSize: shot.shotSize,
+    });
+    expect(backdrop).toBe('cafe-interior');
+  });
 });

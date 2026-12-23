@@ -2,9 +2,11 @@ import { describe, expect, it } from 'vitest';
 import * as THREE from 'three';
 import {
   SCENE_PROP_CATALOG,
+  animateSceneProps,
   buildAutoScenePropsForShot,
   createScenePropObject,
   isBuildingPropId,
+  isPersonPropId,
   resolveActorPoseAngles,
 } from '../scenePropsCatalog';
 import {
@@ -37,8 +39,8 @@ describe('scenePropsCatalog', () => {
     expect(THREE.MathUtils.radToDeg(clampedOverride.rightArmPitchRad)).toBeCloseTo(-160, 5);
   });
 
-  it('builds all 15 curated stylized props cleanly with clamped transforms', () => {
-    expect(SCENE_PROP_CATALOG.length).toBe(15);
+  it('builds all 20 curated stylized props cleanly with clamped transforms', () => {
+    expect(SCENE_PROP_CATALOG.length).toBe(20);
 
     for (const item of SCENE_PROP_CATALOG) {
       const obj = createScenePropObject({
@@ -77,6 +79,74 @@ describe('scenePropsCatalog', () => {
     expect(chapel.position.z).toBeCloseTo(-25, 5);
     expect(chapel.userData.scenePropId).toBe('test-far-chapel');
     expect(chapel.children[0].userData.scenePropId).toBe('test-far-chapel');
+  });
+
+  it('builds person props with bright/extra tones and animates walking persons', () => {
+    expect(isPersonPropId('person-walking')).toBe(true);
+    expect(isPersonPropId('person-sitting')).toBe(true);
+    expect(isPersonPropId('park-bench')).toBe(false);
+
+    const bright = createScenePropObject({
+      id: 'p-bright',
+      propId: 'person-standing',
+      personTone: 'bright',
+      x: 0,
+      y: 0,
+      z: 0,
+      rotationYDeg: 0,
+      scale: 1,
+    });
+    const extra = createScenePropObject({
+      id: 'p-extra',
+      propId: 'person-standing',
+      personTone: 'extra',
+      x: 1,
+      y: 0,
+      z: 0,
+      rotationYDeg: 0,
+      scale: 1,
+    });
+    expect(bright.children.length).toBeGreaterThan(0);
+    expect(extra.children.length).toBeGreaterThan(0);
+
+    const findBodyHex = (root: THREE.Group): number | undefined => {
+      let hex: number | undefined;
+      root.traverse((obj) => {
+        if (hex !== undefined) return;
+        if (
+          obj instanceof THREE.Mesh &&
+          obj.material instanceof THREE.MeshStandardMaterial &&
+          obj.geometry instanceof THREE.SphereGeometry
+        ) {
+          hex = obj.material.color.getHex();
+        }
+      });
+      return hex;
+    };
+    expect(findBodyHex(bright)).toBe(0xf4f6f9);
+    expect(findBodyHex(extra)).toBe(0x8e98a6);
+
+    const walker = createScenePropObject({
+      id: 'p-walk',
+      propId: 'person-walking',
+      x: 0,
+      y: 0,
+      z: -2,
+      rotationYDeg: 0,
+      scale: 1,
+    });
+    const group = new THREE.Group();
+    group.add(walker);
+    animateSceneProps(group, 0, 3);
+    expect(walker.position.z).toBeCloseTo(-2, 4);
+    const startLegX = walker.userData.personWalkAnim.leftLeg.rotation.x;
+
+    animateSceneProps(group, 1, 3);
+    expect(walker.position.z).toBeGreaterThan(-0.5);
+    expect(walker.userData.personWalkAnim.leftLeg.rotation.x).not.toBeCloseTo(
+      startLegX,
+      2
+    );
   });
 
   it('infers time of day from Tabitomo spotTime when project timeOfDay is unspecified', () => {

@@ -16,6 +16,7 @@ import {
   TimeOfDay,
 } from '../types';
 import {
+  animateSceneProps,
   buildAutoScenePropsForShot,
   createScenePropObject,
   resolveActorPoseAngles,
@@ -133,7 +134,9 @@ export function resolveLocationBackdrop(
   stageType: StageSceneType,
   shot?: ShotBackdropCue
 ): LocationBackdropType {
-  if (stageType === 'table') return 'cafe-interior';
+  if (stageType === 'table' || shot?.cameraWorkId === 'table-across') {
+    return 'cafe-interior';
+  }
 
   const spotText = shot?.spotName || '';
   const cueText = `${spotText} ${shot?.shortTitle || ''} ${shot?.text || ''}`;
@@ -829,6 +832,9 @@ export interface MannequinRig {
   rightArm: THREE.Group;
   leftLeg: THREE.Group;
   rightLeg: THREE.Group;
+  leftKnee: THREE.Group;
+  rightKnee: THREE.Group;
+  floorMarkers: THREE.Group;
 }
 
 export function applyMannequinAnimation(
@@ -848,11 +854,15 @@ export function applyMannequinAnimation(
 
   if (!resolved.isCustomPose) {
     rig.root.rotation.y = baseYaw;
+    rig.root.userData.poseOffsetY = 0;
     rig.root.position.y = 0;
+    rig.floorMarkers.position.y = 0;
     rig.headGroup.rotation.x = 0;
     rig.headGroup.rotation.y = baseHeadYaw;
     rig.leftArm.rotation.z = 0;
     rig.rightArm.rotation.z = 0;
+    rig.leftKnee.rotation.x = 0;
+    rig.rightKnee.rotation.x = 0;
 
     if (isMovingShot || Math.abs(walkZ) > 0.01) {
       const phase = progress * Math.PI * 2 * 1.4 + walkZ * 2.2;
@@ -872,7 +882,9 @@ export function applyMannequinAnimation(
   }
 
   rig.root.rotation.y = baseYaw + resolved.bodyYawRad;
+  rig.root.userData.poseOffsetY = resolved.hipOffsetY;
   rig.root.position.y = resolved.hipOffsetY;
+  rig.floorMarkers.position.y = -resolved.hipOffsetY;
   rig.headGroup.rotation.x = resolved.headPitchRad;
   rig.headGroup.rotation.y = resolved.hasCustomHeadYaw
     ? resolved.headYawRad
@@ -883,6 +895,8 @@ export function applyMannequinAnimation(
     const swing = Math.sin(phase) * 0.42;
     rig.leftLeg.rotation.x = swing;
     rig.rightLeg.rotation.x = -swing;
+    rig.leftKnee.rotation.x = 0;
+    rig.rightKnee.rotation.x = 0;
     rig.leftArm.rotation.x = -swing * 0.72 + resolved.leftArmPitchRad;
     rig.rightArm.rotation.x = swing * 0.72 + resolved.rightArmPitchRad;
     rig.leftArm.rotation.z = resolved.leftArmRollRad;
@@ -897,6 +911,8 @@ export function applyMannequinAnimation(
       : 0;
   rig.leftLeg.rotation.x = resolved.leftLegPitchRad;
   rig.rightLeg.rotation.x = resolved.rightLegPitchRad;
+  rig.leftKnee.rotation.x = resolved.leftKneePitchRad;
+  rig.rightKnee.rotation.x = resolved.rightKneePitchRad;
   rig.leftArm.rotation.x = resolved.leftArmPitchRad + idleSway;
   rig.leftArm.rotation.z = resolved.leftArmRollRad;
   rig.rightArm.rotation.x = resolved.rightArmPitchRad - idleSway;
@@ -928,6 +944,9 @@ export function createArticulatedMannequin(
 
   const edgeMat = createEdgeMaterial(palette, opacity < 1 ? 0.55 : 0.9);
 
+  const floorMarkers = new THREE.Group();
+  root.add(floorMarkers);
+
   const contactShadow = new THREE.Mesh(
     new THREE.CircleGeometry(0.28, 20),
     new THREE.MeshBasicMaterial({
@@ -939,7 +958,7 @@ export function createArticulatedMannequin(
   );
   contactShadow.rotation.x = -Math.PI / 2;
   contactShadow.position.y = 0.004;
-  root.add(contactShadow);
+  floorMarkers.add(contactShadow);
 
   const visorMat = new THREE.MeshStandardMaterial({
     color: 0xf59e0b,
@@ -1040,11 +1059,18 @@ export function createArticulatedMannequin(
   leftLeg.position.set(-0.1, 0.81, 0);
   const rightLeg = new THREE.Group();
   rightLeg.position.set(0.1, 0.81, 0);
+  const leftKnee = new THREE.Group();
+  leftKnee.position.set(0, -0.4, 0.01);
+  const rightKnee = new THREE.Group();
+  rightKnee.position.set(0, -0.4, 0.01);
+  leftLeg.add(leftKnee);
+  rightLeg.add(rightKnee);
   root.add(leftArm, rightArm, leftLeg, rightLeg);
 
   for (const side of [-1, 1] as const) {
     const armGroup = side === -1 ? leftArm : rightArm;
     const legGroup = side === -1 ? leftLeg : rightLeg;
+    const kneeGroup = side === -1 ? leftKnee : rightKnee;
 
     addBodyMesh(new THREE.SphereGeometry(0.058, 14, 14), jointMat, [0, 0, 0], armGroup);
     addBodyMesh(
@@ -1085,14 +1111,14 @@ export function createArticulatedMannequin(
     addBodyMesh(
       new THREE.SphereGeometry(0.05, 12, 12),
       jointMat,
-      [0, -0.4, 0.01],
-      legGroup
+      [0, 0, 0],
+      kneeGroup
     );
     addBodyMesh(
       new THREE.CylinderGeometry(0.048, 0.036, 0.37, 12),
       bodyMat,
-      [0, -0.6, 0],
-      legGroup,
+      [0, -0.2, -0.01],
+      kneeGroup,
       undefined,
       undefined,
       true
@@ -1100,8 +1126,8 @@ export function createArticulatedMannequin(
     addBodyMesh(
       new THREE.BoxGeometry(0.08, 0.05, 0.18),
       jointMat,
-      [0, -0.785, 0.04],
-      legGroup
+      [0, -0.385, 0.03],
+      kneeGroup
     );
   }
 
@@ -1112,10 +1138,20 @@ export function createArticulatedMannequin(
   );
   dirCone.rotation.x = Math.PI / 2;
   dirCone.position.set(0, 0.02, 0.42);
-  root.add(dirCone);
+  floorMarkers.add(dirCone);
 
   root.scale.setScalar(scale);
-  return { root, headGroup, leftArm, rightArm, leftLeg, rightLeg };
+  return {
+    root,
+    headGroup,
+    leftArm,
+    rightArm,
+    leftLeg,
+    rightLeg,
+    leftKnee,
+    rightKnee,
+    floorMarkers,
+  };
 }
 
 function addForegroundBotanicalCluster(
@@ -1712,16 +1748,173 @@ export function populateStageProps(
     stageGroup.add(landmarkGroup);
   }
 
+  const isSeatedTableAcross = shotMeta?.cameraWorkId === 'table-across';
+
   if (
     stageType === 'person' &&
     options.showPerson &&
     options.showSubActor &&
-    !options.isTwoPerson
+    !options.isTwoPerson &&
+    !isSeatedTableAcross
   ) {
     const { root: subActor } = createArticulatedMannequin(0.48, 0.94, palette);
     subActor.position.set(-0.42, 0, 0.48);
     subActor.rotation.y = 0.25;
     stageGroup.add(subActor);
+  }
+
+  // 対面テーブル越しカット専用：着座チェア＋正面テーブル＋相手側/手前前ボケのカップ類
+  if (isSeatedTableAcross) {
+    const chairSeatXs = options.isTwoPerson ? [-0.34, 0.34] : [0];
+    for (const cx of chairSeatXs) {
+      // 座面
+      addOutlinedMesh(
+        stageGroup,
+        new THREE.BoxGeometry(0.46, 0.05, 0.44),
+        woodMat,
+        edgeMat,
+        [cx, 0.43, -0.04],
+        undefined,
+        undefined,
+        true,
+        true
+      );
+      // 背もたれ
+      addOutlinedMesh(
+        stageGroup,
+        new THREE.BoxGeometry(0.46, 0.44, 0.05),
+        woodMat,
+        edgeMat,
+        [cx, 0.67, -0.24],
+        undefined,
+        undefined,
+        true,
+        false
+      );
+      // 4本脚
+      for (const lx of [-0.19, 0.19]) {
+        for (const lz of [-0.21, 0.14]) {
+          addOutlinedMesh(
+            stageGroup,
+            new THREE.CylinderGeometry(0.02, 0.018, 0.43, 8),
+            propMat,
+            edgeMat,
+            [cx + lx, 0.215, lz],
+            undefined,
+            undefined,
+            true,
+            false
+          );
+        }
+      }
+    }
+
+    const tableW = options.isTwoPerson ? 1.44 : 1.12;
+    const tableD = 0.72;
+    const tableZ = 0.62;
+    // 天板
+    addOutlinedMesh(
+      stageGroup,
+      new THREE.BoxGeometry(tableW, 0.055, tableD),
+      woodMat,
+      edgeMat,
+      [0, 0.74, tableZ],
+      undefined,
+      undefined,
+      true,
+      true
+    );
+    // テーブル脚＆ベース
+    addOutlinedMesh(
+      stageGroup,
+      new THREE.CylinderGeometry(0.05, 0.06, 0.72, 12),
+      propMat,
+      edgeMat,
+      [0, 0.36, tableZ],
+      undefined,
+      undefined,
+      true,
+      false
+    );
+    addOutlinedMesh(
+      stageGroup,
+      new THREE.CylinderGeometry(0.28, 0.3, 0.03, 14),
+      propMat,
+      edgeMat,
+      [0, 0.015, tableZ],
+      undefined,
+      undefined,
+      true,
+      false
+    );
+
+    const cupAccentMat = new THREE.MeshStandardMaterial({
+      color: 0xf59e0b,
+      roughness: 0.3,
+    });
+    // 相手側のソーサー＆カップ（正面人物の手元）
+    const partnerCupXs = options.isTwoPerson ? [-0.34, 0.34] : [-0.14];
+    for (const px of partnerCupXs) {
+      addOutlinedMesh(
+        stageGroup,
+        new THREE.CylinderGeometry(0.095, 0.085, 0.018, 12),
+        creamMat,
+        edgeMat,
+        [px, 0.778, 0.45],
+        undefined,
+        undefined,
+        true,
+        false
+      );
+      addOutlinedMesh(
+        stageGroup,
+        new THREE.CylinderGeometry(0.052, 0.042, 0.11, 12),
+        cupAccentMat,
+        edgeMat,
+        [px, 0.835, 0.45],
+        undefined,
+        undefined,
+        true,
+        false
+      );
+    }
+
+    // 相手側プレート
+    addOutlinedMesh(
+      stageGroup,
+      new THREE.CylinderGeometry(0.13, 0.11, 0.02, 14),
+      creamMat,
+      edgeMat,
+      [options.isTwoPerson ? 0 : 0.18, 0.78, 0.48],
+      undefined,
+      undefined,
+      true,
+      false
+    );
+
+    // カメラ手前側の前ボケ用グラス／カップ＆ソーサー
+    addOutlinedMesh(
+      stageGroup,
+      new THREE.CylinderGeometry(0.095, 0.085, 0.018, 12),
+      creamMat,
+      edgeMat,
+      [0.24, 0.778, 0.82],
+      undefined,
+      undefined,
+      true,
+      false
+    );
+    addOutlinedMesh(
+      stageGroup,
+      new THREE.CylinderGeometry(0.05, 0.042, 0.13, 12),
+      lightPropMat,
+      edgeMat,
+      [0.24, 0.845, 0.82],
+      undefined,
+      undefined,
+      true,
+      false
+    );
   }
 
   if (!skipGenericBackdrop) {
@@ -1751,11 +1944,17 @@ export function populateStageProps(
     interiorFloor.receiveShadow = true;
     stageGroup.add(interiorFloor);
 
-    // 背面＆左側のカフェ壁＋大きな格子窓
+    // 背面＆左側のカフェ壁（白い人物が溶け込まないよう少しトーンを落とす）
+    const cafeWallMat = new THREE.MeshStandardMaterial({
+      color: themeMode === 'dark' ? 0x6f6458 : 0xb5a695,
+      roughness: 0.88,
+      metalness: 0.03,
+      flatShading: true,
+    });
     addOutlinedMesh(
       stageGroup,
       new THREE.BoxGeometry(8.6, 3.6, 0.14),
-      creamMat,
+      cafeWallMat,
       edgeMat,
       [0, 1.8, -3.5],
       undefined,
@@ -1766,7 +1965,7 @@ export function populateStageProps(
     addOutlinedMesh(
       stageGroup,
       new THREE.BoxGeometry(0.14, 3.6, 6.8),
-      creamMat,
+      cafeWallMat,
       edgeMat,
       [-3.4, 1.8, -0.4],
       undefined,
@@ -1775,11 +1974,11 @@ export function populateStageProps(
       true
     );
 
-    // 窓枠＆明るい外光プレート（左壁＋奥右）
+    // 窓枠＆落ち着いた外光プレート（左壁＋奥右）
     const windowGlowMat = new THREE.MeshBasicMaterial({
       color: effectiveTime === 'night' ? 0xfbbf24 : effectiveTime === 'sunset' ? 0xfdba74 : 0xfef3c7,
       transparent: true,
-      opacity: lightsOn ? 0.92 : 0.72,
+      opacity: lightsOn ? 0.82 : 0.55,
       side: THREE.DoubleSide,
     });
     const leftWindow = new THREE.Mesh(
@@ -1874,63 +2073,65 @@ export function populateStageProps(
     addBistroTableSet(stageGroup, 1.95, -1.95, woodMat, propMat, edgeMat);
     addBroadleafTree(stageGroup, 3.05, -2.8, 0.65, trunkMat, foliageMat, edgeMat);
 
-    // 手前のメインテーブル（小物＆人物用）
-    const tableZ = stageType === 'table' ? 0.15 : -1.35;
-    addOutlinedMesh(
-      stageGroup,
-      new THREE.BoxGeometry(1.32, 0.06, 0.82),
-      woodMat,
-      edgeMat,
-      [0, 0.88, tableZ],
-      undefined,
-      undefined,
-      true,
-      true
-    );
-    const tableLeg = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.06, 0.07, 0.86, 12),
-      propMat
-    );
-    tableLeg.position.set(0, 0.43, tableZ);
-    tableLeg.castShadow = true;
-    stageGroup.add(tableLeg);
+    // 手前のメインテーブル（小物＆人物用。対面テーブル越し専用カットでは重複を避ける）
+    if (!isSeatedTableAcross) {
+      const tableZ = stageType === 'table' ? 0.15 : -1.35;
+      addOutlinedMesh(
+        stageGroup,
+        new THREE.BoxGeometry(1.32, 0.06, 0.82),
+        woodMat,
+        edgeMat,
+        [0, 0.88, tableZ],
+        undefined,
+        undefined,
+        true,
+        true
+      );
+      const tableLeg = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.06, 0.07, 0.86, 12),
+        propMat
+      );
+      tableLeg.position.set(0, 0.43, tableZ);
+      tableLeg.castShadow = true;
+      stageGroup.add(tableLeg);
 
-    const cup = addOutlinedMesh(
-      stageGroup,
-      new THREE.CylinderGeometry(0.065, 0.052, 0.14, 14),
-      new THREE.MeshStandardMaterial({ color: 0xf59e0b, roughness: 0.3 }),
-      edgeMat,
-      [-0.12, 0.98, tableZ + 0.04],
-      undefined,
-      undefined,
-      true,
-      false
-    );
-    void cup;
+      const cup = addOutlinedMesh(
+        stageGroup,
+        new THREE.CylinderGeometry(0.065, 0.052, 0.14, 14),
+        new THREE.MeshStandardMaterial({ color: 0xf59e0b, roughness: 0.3 }),
+        edgeMat,
+        [-0.12, 0.98, tableZ + 0.04],
+        undefined,
+        undefined,
+        true,
+        false
+      );
+      void cup;
 
-    addOutlinedMesh(
-      stageGroup,
-      new THREE.CylinderGeometry(0.11, 0.1, 0.02, 14),
-      creamMat,
-      edgeMat,
-      [-0.12, 0.92, tableZ + 0.04],
-      undefined,
-      undefined,
-      true,
-      false
-    );
+      addOutlinedMesh(
+        stageGroup,
+        new THREE.CylinderGeometry(0.11, 0.1, 0.02, 14),
+        creamMat,
+        edgeMat,
+        [-0.12, 0.92, tableZ + 0.04],
+        undefined,
+        undefined,
+        true,
+        false
+      );
 
-    addOutlinedMesh(
-      stageGroup,
-      new THREE.BoxGeometry(0.2, 0.1, 0.14),
-      creamMat,
-      edgeMat,
-      [0.16, 0.96, tableZ],
-      [0, -0.35, 0],
-      undefined,
-      true,
-      false
-    );
+      addOutlinedMesh(
+        stageGroup,
+        new THREE.BoxGeometry(0.2, 0.1, 0.14),
+        creamMat,
+        edgeMat,
+        [0.16, 0.96, tableZ],
+        [0, -0.35, 0],
+        undefined,
+        true,
+        false
+      );
+    }
   } else if (backdrop === 'cafe-entrance') {
     // レンガ・タイル前庭と歩道
     const patioGeo = new THREE.PlaneGeometry(10.5, 6.2);
@@ -3415,6 +3616,7 @@ export async function bakeProjectStoryboards(
       const showSubActor =
         showPerson &&
         !isTwoPerson &&
+        shot.cameraWorkId !== 'table-across' &&
         (shot.orientation === 'over-shoulder' ||
           options.subject === '恋人・パートナー' ||
           options.subject === '友達');
@@ -3487,15 +3689,27 @@ export async function bakeProjectStoryboards(
         );
 
         const actorForwardSign = faceBackdrop ? -1 : 1;
+        const effectivePose =
+          shot.actorPose ??
+          (shot.cameraWorkId === 'table-across'
+            ? { preset: 'sitting' as const }
+            : undefined);
         applyMannequinAnimation(
           mainRig,
           pose.actorWalkZ,
           p,
           isMovingShot,
-          shot.actorPose,
+          effectivePose,
           pose.actorHeadYaw
         );
-        applyMannequinAnimation(partnerRig, pose.actorWalkZ, p, isMovingShot);
+        applyMannequinAnimation(
+          partnerRig,
+          pose.actorWalkZ,
+          p,
+          isMovingShot,
+          effectivePose
+        );
+        animateSceneProps(customPropsGroup, p, shot.durationSec || 3);
         if (mainHead && !shot.actorPose) {
           mainHead.rotation.y = pose.actorHeadYaw;
         }

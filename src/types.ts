@@ -143,9 +143,22 @@ export interface ActorPose {
   rightArmRollDeg?: number;
 }
 
-export type ScenePropCategory = '自然' | '街・公園' | '建物' | '室内・カフェ' | '乗り物・小物';
+export type PersonPropTone = 'bright' | 'extra';
+
+export type ScenePropCategory =
+  | '人物'
+  | '自然'
+  | '街・公園'
+  | '建物'
+  | '室内・カフェ'
+  | '乗り物・小物';
 
 export type ScenePropId =
+  | 'person-standing'
+  | 'person-walking'
+  | 'person-sitting'
+  | 'person-waving'
+  | 'person-pointing'
   | 'sakura-tree'
   | 'green-tree'
   | 'pine-tree'
@@ -173,6 +186,7 @@ export interface ScenePropPlacement {
   rotationYDeg: number;
   scale: number;
   customGlbId?: string;
+  personTone?: PersonPropTone;
 }
 
 export interface PlannedShot {

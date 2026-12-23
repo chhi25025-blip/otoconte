@@ -3,6 +3,7 @@ import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import {
   ActorPose,
   ActorPosePreset,
+  PersonPropTone,
   PlannedShot,
   ScenePropCategory,
   ScenePropId,
@@ -38,6 +39,8 @@ export interface ResolvedActorPoseAngles {
   rightArmRollRad: number;
   leftLegPitchRad: number;
   rightLegPitchRad: number;
+  leftKneePitchRad: number;
+  rightKneePitchRad: number;
   hipOffsetY: number;
 }
 
@@ -75,6 +78,8 @@ export function resolveActorPoseAngles(
       rightArmRollRad: 0,
       leftLegPitchRad: 0,
       rightLegPitchRad: 0,
+      leftKneePitchRad: 0,
+      rightKneePitchRad: 0,
       hipOffsetY: 0,
     };
   }
@@ -87,6 +92,8 @@ export function resolveActorPoseAngles(
   let baseRightArmRollDeg = -4;
   let baseLeftLegPitchDeg = 0;
   let baseRightLegPitchDeg = 0;
+  let baseLeftKneePitchDeg = 0;
+  let baseRightKneePitchDeg = 0;
   let hipOffsetY = 0;
 
   switch (preset) {
@@ -96,11 +103,13 @@ export function resolveActorPoseAngles(
       baseRightArmPitchDeg = 8;
       break;
     case 'sitting':
-      hipOffsetY = -0.34;
-      baseLeftLegPitchDeg = -82;
-      baseRightLegPitchDeg = -82;
-      baseLeftArmPitchDeg = -24;
-      baseRightArmPitchDeg = -24;
+      hipOffsetY = -0.36;
+      baseLeftLegPitchDeg = -88;
+      baseRightLegPitchDeg = -88;
+      baseLeftKneePitchDeg = 88;
+      baseRightKneePitchDeg = 88;
+      baseLeftArmPitchDeg = -34;
+      baseRightArmPitchDeg = -34;
       break;
     case 'pointing':
       baseHeadPitchDeg = -8;
@@ -158,6 +167,8 @@ export function resolveActorPoseAngles(
     rightArmRollRad: THREE.MathUtils.degToRad(rightArmRollDeg),
     leftLegPitchRad: THREE.MathUtils.degToRad(baseLeftLegPitchDeg),
     rightLegPitchRad: THREE.MathUtils.degToRad(baseRightLegPitchDeg),
+    leftKneePitchRad: THREE.MathUtils.degToRad(baseLeftKneePitchDeg),
+    rightKneePitchRad: THREE.MathUtils.degToRad(baseRightKneePitchDeg),
     hipOffsetY,
   };
 }
@@ -170,6 +181,7 @@ export interface ScenePropCatalogItem {
 }
 
 export const SCENE_PROP_CATEGORIES: ScenePropCategory[] = [
+  '人物',
   '自然',
   '街・公園',
   '建物',
@@ -177,7 +189,30 @@ export const SCENE_PROP_CATEGORIES: ScenePropCategory[] = [
   '乗り物・小物',
 ];
 
+export const PERSON_PROP_IDS: readonly Exclude<ScenePropId, 'custom-glb'>[] = [
+  'person-standing',
+  'person-walking',
+  'person-sitting',
+  'person-waving',
+  'person-pointing',
+];
+
+export function isPersonPropId(propId: ScenePropId): boolean {
+  return (
+    propId === 'person-standing' ||
+    propId === 'person-walking' ||
+    propId === 'person-sitting' ||
+    propId === 'person-waving' ||
+    propId === 'person-pointing'
+  );
+}
+
 export const SCENE_PROP_CATALOG: ScenePropCatalogItem[] = [
+  { id: 'person-standing', label: '立つ人', category: '人物' },
+  { id: 'person-walking', label: '歩く人', category: '人物' },
+  { id: 'person-sitting', label: '座る人', category: '人物' },
+  { id: 'person-waving', label: '手を振る人', category: '人物' },
+  { id: 'person-pointing', label: '指さす人', category: '人物' },
   { id: 'sakura-tree', label: '桜の木', category: '自然' },
   { id: 'green-tree', label: '広葉樹', category: '自然' },
   { id: 'pine-tree', label: '針葉樹', category: '自然' },
@@ -293,6 +328,230 @@ function addShadowMesh(
   m.receiveShadow = true;
   parent.add(m);
   return m;
+}
+
+interface PersonWalkAnimData {
+  leftArm: THREE.Group;
+  rightArm: THREE.Group;
+  leftLeg: THREE.Group;
+  rightLeg: THREE.Group;
+  leftKnee: THREE.Group;
+  rightKnee: THREE.Group;
+  baseX: number;
+  baseY: number;
+  baseZ: number;
+  yawRad: number;
+  scale: number;
+}
+
+interface PersonWaveAnimData {
+  rightArm: THREE.Group;
+}
+
+function buildPersonProp(
+  propId:
+    | 'person-standing'
+    | 'person-walking'
+    | 'person-sitting'
+    | 'person-waving'
+    | 'person-pointing',
+  tone: PersonPropTone = 'bright'
+): THREE.Group {
+  const root = new THREE.Group();
+  const isExtra = tone === 'extra';
+
+  const bodyMat = new THREE.MeshStandardMaterial({
+    color: isExtra ? 0x8e98a6 : 0xf4f6f9,
+    roughness: isExtra ? 0.72 : 0.46,
+    metalness: 0.05,
+  });
+  const jointMat = new THREE.MeshStandardMaterial({
+    color: isExtra ? 0x5b6472 : 0x334155,
+    roughness: isExtra ? 0.68 : 0.52,
+    metalness: isExtra ? 0.08 : 0.16,
+  });
+  const visorMat = new THREE.MeshStandardMaterial({
+    color: isExtra ? 0x6b7482 : 0xf59e0b,
+    emissive: isExtra ? 0x000000 : 0xd97706,
+    emissiveIntensity: isExtra ? 0 : 0.25,
+    roughness: isExtra ? 0.65 : 0.25,
+    metalness: isExtra ? 0.05 : 0.35,
+  });
+  const edgeMat = new THREE.LineBasicMaterial({
+    color: isExtra ? 0x475569 : 0x1e293b,
+    transparent: true,
+    opacity: isExtra ? 0.38 : 0.72,
+  });
+
+  // 足元の接地影（座るポーズでも床に残す）
+  const shadow = new THREE.Mesh(
+    new THREE.CircleGeometry(0.26, 18),
+    new THREE.MeshBasicMaterial({
+      color: 0x0f172a,
+      transparent: true,
+      opacity: isExtra ? 0.12 : 0.2,
+      depthWrite: false,
+    })
+  );
+  shadow.rotation.x = -Math.PI / 2;
+  shadow.position.y = 0.004;
+  root.add(shadow);
+
+  const bodyRoot = new THREE.Group();
+  root.add(bodyRoot);
+
+  const addPart = (
+    geo: THREE.BufferGeometry,
+    mat: THREE.Material,
+    pos: [number, number, number],
+    target: THREE.Group = bodyRoot,
+    scaleVec?: [number, number, number],
+    rot?: [number, number, number],
+    withEdge = false
+  ) => {
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.position.set(pos[0], pos[1], pos[2]);
+    if (scaleVec) mesh.scale.set(scaleVec[0], scaleVec[1], scaleVec[2]);
+    if (rot) mesh.rotation.set(rot[0], rot[1], rot[2]);
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    if (withEdge) {
+      mesh.add(new THREE.LineSegments(new THREE.EdgesGeometry(geo, 28), edgeMat));
+    }
+    target.add(mesh);
+    return mesh;
+  };
+
+  // 頭＋バイザー
+  const headGroup = new THREE.Group();
+  headGroup.position.set(0, 1.5, 0);
+  addPart(new THREE.SphereGeometry(0.115, 16, 12), bodyMat, [0, 0.12, 0], headGroup, [0.92, 1.12, 0.98]);
+  addPart(new THREE.CylinderGeometry(0.108, 0.108, 0.048, 14), jointMat, [0, 0.13, 0], headGroup, [0.94, 1, 1.0]);
+  addPart(new THREE.BoxGeometry(0.145, 0.048, 0.062), visorMat, [0, 0.13, 0.088], headGroup);
+  bodyRoot.add(headGroup);
+
+  // 首・胴・腰
+  addPart(new THREE.CylinderGeometry(0.045, 0.05, 0.09, 10), jointMat, [0, 1.49, 0]);
+  addPart(new THREE.CylinderGeometry(0.17, 0.13, 0.34, 12), bodyMat, [0, 1.28, 0], bodyRoot, [1.15, 1, 0.72], undefined, true);
+  addPart(new THREE.BoxGeometry(0.18, 0.14, 0.03), jointMat, [0, 1.31, 0.11]);
+  addPart(new THREE.CylinderGeometry(0.12, 0.13, 0.18, 10), jointMat, [0, 1.04, 0], bodyRoot, [1.05, 1, 0.68]);
+  addPart(new THREE.CylinderGeometry(0.135, 0.12, 0.16, 12), bodyMat, [0, 0.89, 0], bodyRoot, [1.1, 1, 0.75], undefined, true);
+
+  // 両腕・両脚・膝関節
+  const leftArm = new THREE.Group();
+  leftArm.position.set(-0.23, 1.41, 0);
+  const rightArm = new THREE.Group();
+  rightArm.position.set(0.23, 1.41, 0);
+  const leftLeg = new THREE.Group();
+  leftLeg.position.set(-0.1, 0.81, 0);
+  const rightLeg = new THREE.Group();
+  rightLeg.position.set(0.1, 0.81, 0);
+  const leftKnee = new THREE.Group();
+  leftKnee.position.set(0, -0.4, 0.01);
+  const rightKnee = new THREE.Group();
+  rightKnee.position.set(0, -0.4, 0.01);
+  leftLeg.add(leftKnee);
+  rightLeg.add(rightKnee);
+  bodyRoot.add(leftArm, rightArm, leftLeg, rightLeg);
+
+  for (const side of [-1, 1] as const) {
+    const armGroup = side === -1 ? leftArm : rightArm;
+    const legGroup = side === -1 ? leftLeg : rightLeg;
+    const kneeGroup = side === -1 ? leftKnee : rightKnee;
+
+    addPart(new THREE.SphereGeometry(0.058, 10, 10), jointMat, [0, 0, 0], armGroup);
+    addPart(new THREE.CylinderGeometry(0.046, 0.038, 0.27, 8), bodyMat, [side * 0.02, -0.16, -0.01], armGroup, undefined, [0, 0, side * -0.08], true);
+    addPart(new THREE.SphereGeometry(0.042, 10, 10), jointMat, [side * 0.03, -0.31, -0.01], armGroup);
+    addPart(new THREE.CylinderGeometry(0.036, 0.03, 0.25, 8), bodyMat, [side * 0.03, -0.46, 0.02], armGroup, undefined, [0.12, 0, 0], true);
+
+    addPart(new THREE.SphereGeometry(0.055, 10, 10), jointMat, [0, 0, 0], legGroup);
+    addPart(new THREE.CylinderGeometry(0.068, 0.052, 0.38, 10), bodyMat, [0, -0.2, 0], legGroup, undefined, undefined, true);
+    addPart(new THREE.SphereGeometry(0.05, 10, 10), jointMat, [0, 0, 0], kneeGroup);
+    addPart(new THREE.CylinderGeometry(0.048, 0.036, 0.37, 10), bodyMat, [0, -0.2, -0.01], kneeGroup, undefined, undefined, true);
+    addPart(new THREE.BoxGeometry(0.08, 0.05, 0.18), jointMat, [0, -0.385, 0.03], kneeGroup);
+  }
+
+  if (propId === 'person-sitting') {
+    bodyRoot.position.y = -0.36;
+    leftLeg.rotation.x = THREE.MathUtils.degToRad(-88);
+    rightLeg.rotation.x = THREE.MathUtils.degToRad(-88);
+    leftKnee.rotation.x = THREE.MathUtils.degToRad(88);
+    rightKnee.rotation.x = THREE.MathUtils.degToRad(88);
+    leftArm.rotation.x = THREE.MathUtils.degToRad(-34);
+    rightArm.rotation.x = THREE.MathUtils.degToRad(-34);
+  } else if (propId === 'person-waving') {
+    rightArm.rotation.x = THREE.MathUtils.degToRad(-142);
+    rightArm.rotation.z = THREE.MathUtils.degToRad(-22);
+    headGroup.rotation.x = THREE.MathUtils.degToRad(-4);
+    root.userData.personWaveAnim = { rightArm } satisfies PersonWaveAnimData;
+  } else if (propId === 'person-pointing') {
+    rightArm.rotation.x = THREE.MathUtils.degToRad(-78);
+    rightArm.rotation.z = THREE.MathUtils.degToRad(-8);
+    headGroup.rotation.x = THREE.MathUtils.degToRad(-8);
+  } else if (propId === 'person-walking') {
+    // 静止表示でも歩いて見えるよう初期ステップ姿勢を付与
+    leftLeg.rotation.x = 0.28;
+    rightLeg.rotation.x = -0.28;
+    leftKnee.rotation.x = 0.12;
+    rightKnee.rotation.x = 0.04;
+    leftArm.rotation.x = -0.22;
+    rightArm.rotation.x = 0.22;
+    root.userData.personWalkAnim = {
+      leftArm,
+      rightArm,
+      leftLeg,
+      rightLeg,
+      leftKnee,
+      rightKnee,
+      baseX: 0,
+      baseY: 0,
+      baseZ: 0,
+      yawRad: 0,
+      scale: 1,
+    } satisfies PersonWalkAnimData;
+  }
+
+  return root;
+}
+
+export function animateSceneProps(
+  customPropsGroup: THREE.Group,
+  progress: number,
+  durationSec: number,
+  getGroundY?: (x: number, z: number) => number
+): void {
+  const safeP = Math.max(0, Math.min(1, progress));
+  const safeDur = Math.max(1.2, durationSec || 3);
+
+  for (const child of customPropsGroup.children) {
+    const walkAnim = child.userData.personWalkAnim as
+      | PersonWalkAnimData
+      | undefined;
+    if (walkAnim) {
+      const travel = safeP * Math.min(3.2, safeDur * 0.95) * walkAnim.scale;
+      const nx = walkAnim.baseX + Math.sin(walkAnim.yawRad) * travel;
+      const nz = walkAnim.baseZ + Math.cos(walkAnim.yawRad) * travel;
+      const groundY = getGroundY ? getGroundY(nx, nz) : 0;
+      child.position.set(nx, walkAnim.baseY + groundY, nz);
+
+      const phase = safeP * Math.PI * 2 * Math.max(1.1, safeDur * 0.45);
+      const swing = Math.sin(phase + 0.65) * 0.44;
+      walkAnim.leftLeg.rotation.x = swing;
+      walkAnim.rightLeg.rotation.x = -swing;
+      walkAnim.leftKnee.rotation.x = Math.max(0, -swing * 0.45);
+      walkAnim.rightKnee.rotation.x = Math.max(0, swing * 0.45);
+      walkAnim.leftArm.rotation.x = -swing * 0.72;
+      walkAnim.rightArm.rotation.x = swing * 0.72;
+    }
+
+    const waveAnim = child.userData.personWaveAnim as
+      | PersonWaveAnimData
+      | undefined;
+    if (waveAnim) {
+      waveAnim.rightArm.rotation.z =
+        THREE.MathUtils.degToRad(-22) + Math.sin(safeP * Math.PI * 4) * 0.22;
+    }
+  }
 }
 
 function buildSakuraTree(): THREE.Group {
@@ -663,6 +922,13 @@ export function createScenePropObject(placement: ScenePropPlacement): THREE.Grou
   let group: THREE.Group;
 
   switch (placement.propId) {
+    case 'person-standing':
+    case 'person-walking':
+    case 'person-sitting':
+    case 'person-waving':
+    case 'person-pointing':
+      group = buildPersonProp(placement.propId, placement.personTone ?? 'bright');
+      break;
     case 'sakura-tree':
       group = buildSakuraTree();
       break;
@@ -737,6 +1003,16 @@ export function createScenePropObject(placement: ScenePropPlacement): THREE.Grou
     Number.isFinite(placement.rotationYDeg) ? placement.rotationYDeg : 0
   );
   group.scale.setScalar(safeScale);
+  const walkAnim = group.userData.personWalkAnim as
+    | PersonWalkAnimData
+    | undefined;
+  if (walkAnim) {
+    walkAnim.baseX = group.position.x;
+    walkAnim.baseY = group.position.y;
+    walkAnim.baseZ = group.position.z;
+    walkAnim.yawRad = group.rotation.y;
+    walkAnim.scale = safeScale;
+  }
   group.name = placement.id;
   group.userData.scenePropId = placement.id;
   group.traverse((child) => {
@@ -753,7 +1029,8 @@ export function buildAutoScenePropsForShot(
   shot: Pick<
     PlannedShot,
     'id' | 'shortTitle' | 'text' | 'orientation' | 'stageType' | 'spotName' | 'section'
-  >,
+  > &
+    Partial<Pick<PlannedShot, 'cameraWorkId'>>,
   backdrop: string
 ): ScenePropPlacement[] {
   const cue = `${shot.spotName || ''} ${shot.shortTitle || ''} ${shot.text || ''}`;
@@ -787,8 +1064,11 @@ export function buildAutoScenePropsForShot(
     return [];
   }
 
-  // カフェ店内(table)は既存ステージにテーブルセットがあるため重複配置を避ける
-  if (backdrop === 'cafe-interior' && shot.stageType === 'table') {
+  // カフェ店内(table)および対面テーブル越しは既存ステージにテーブルセットがあるため重複配置を避ける
+  if (
+    (backdrop === 'cafe-interior' && shot.stageType === 'table') ||
+    shot.cameraWorkId === 'table-across'
+  ) {
     return [];
   }
 
